@@ -1,5 +1,6 @@
 pub mod cincosverdes;
 pub mod dealers_dilemma;
+pub mod hearts;
 pub mod hotdog;
 pub mod kaibosh;
 pub mod kansascity;
