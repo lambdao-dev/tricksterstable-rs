@@ -114,7 +114,13 @@ pub struct HeartsGame {
     // The previous trick and who won it, so players can see what happened
     pub last_trick: Vec<Option<Card>>,
     pub last_trick_winner: Option<usize>,
+    // Points the winner of the last trick took with it
+    #[serde(default)]
+    pub last_trick_points: i32,
     pub tricks_played: usize,
+    // Tricks completed this game (tricks_played resets every hand)
+    #[serde(default)]
+    pub trick_count: usize,
     pub pass_direction: PassDirection,
     // Cards each player chose to pass this hand (kept after passing so the passer knows where they are)
     pub passed_cards: Vec<Vec<Card>>,
@@ -157,7 +163,9 @@ pub struct PlayerView {
     pub current_trick: Vec<Option<Card>>,
     pub last_trick: Vec<Option<Card>>,
     pub last_trick_winner: Option<usize>,
+    pub last_trick_points: i32,
     pub tricks_played: usize,
+    pub trick_count: usize,
     pub pass_direction: PassDirection,
     // Player this player passes to (None when holding)
     pub pass_target: Option<usize>,
@@ -487,7 +495,9 @@ impl HeartsGame {
         self.hand_points[winner] += points;
         self.last_trick = std::mem::replace(&mut self.current_trick, vec![None; self.num_players]);
         self.last_trick_winner = Some(winner);
+        self.last_trick_points = points;
         self.tricks_played += 1;
+        self.trick_count += 1;
         self.lead_player = winner;
         self.current_player = winner;
 
@@ -556,7 +566,9 @@ impl HeartsGame {
             current_trick: self.current_trick.clone(),
             last_trick: self.last_trick.clone(),
             last_trick_winner: self.last_trick_winner,
+            last_trick_points: self.last_trick_points,
             tricks_played: self.tricks_played,
+            trick_count: self.trick_count,
             pass_direction: self.pass_direction,
             pass_target: self.pass_target(player),
             passed_cards: self.passed_cards[player].clone(),
@@ -841,6 +853,9 @@ mod tests {
         game.end_trick();
         assert_eq!(game.hand_points, vec![0, 0, 15]);
         assert_eq!(game.current_player, 2);
+        assert_eq!(game.last_trick_winner, Some(2));
+        assert_eq!(game.last_trick_points, 15);
+        assert_eq!(game.trick_count, 1);
     }
 
     #[test]
