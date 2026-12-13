@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 // Used to indicate when a player does not want to spawn more monsters
-const CONFIRM_SPAWN: i32 = -2;
-const UNDO_SPAWN: i32 = -3;
+pub const CONFIRM_SPAWN: i32 = -2;
+pub const UNDO_SPAWN: i32 = -3;
 // Max points
 // 2 - 1 point for each card of that number (6 suits)
 // 2 points for a dragon (one of each number)
@@ -168,6 +168,33 @@ pub struct Change {
     dismiss_after_seconds: i32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: State,
+    pub current_player: usize,
+    pub lead_player: usize,
+    pub dealer: usize,
+    pub round: usize,
+    pub scores: [i32; 4],
+    pub winner: Option<usize>,
+    // Only this player's hand is visible
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; 4],
+    // Only this player's torch is visible
+    pub torch: Option<Card>,
+    pub has_torch: [bool; 4],
+    pub current_trick: [Option<Card>; 4],
+    pub voids: [Vec<Suit>; 4],
+    pub dungeon_cards: [Vec<Card>; 8],
+    pub player_dungeon_offset: [i32; 4],
+    pub spawnable_cards: Vec<Card>,
+    pub spawnable_staged: Vec<Card>,
+    // Empty unless it is this player's turn
+    pub legal_moves: Vec<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrickResult {
     pub dungeon_warden: usize,
@@ -206,6 +233,9 @@ pub struct TorchlitGame {
     pub round: usize,
     // Which player is the human player
     pub human_player: Option<usize>,
+    // Additional human players for multiplayer games (e.g. several humans online with CPUs filling the rest)
+    #[serde(default)]
+    pub human_players: Vec<usize>,
     // Cards selected as the torch card
     pub torches: [Option<Card>; 4],
     // Cards at each dungeon space
@@ -240,6 +270,23 @@ impl TorchlitGame {
         game.human_player = Some(human_player);
         game.deal();
         game
+    }
+
+    // Multiplayer game where any number of seats are human and the rest are CPU players
+    pub fn new_with_human_players(human_players: Vec<usize>) -> Self {
+        let mut game = Self {
+            no_changes: false,
+            human_players,
+            ..Default::default()
+        };
+        let mut rng = rand::thread_rng();
+        game.dealer = rng.gen_range(0..4);
+        game.deal();
+        game
+    }
+
+    pub fn is_human(&self, player: usize) -> bool {
+        self.human_player == Some(player) || self.human_players.contains(&player)
     }
 
     // Called at the start of a game and when a new hand is dealt
@@ -398,7 +445,7 @@ impl TorchlitGame {
             playable_actions.push(CONFIRM_SPAWN);
         }
 
-        if Some(self.current_player) == self.human_player && !self.spawnable_staged.is_empty() {
+        if self.is_human(self.current_player) && !self.spawnable_staged.is_empty() {
             playable_actions.push(UNDO_SPAWN);
         }
 
@@ -572,7 +619,7 @@ impl TorchlitGame {
             State::SpawnMonsters => {
                 if action == CONFIRM_SPAWN {
                     let index = self.new_change();
-                    if Some(self.current_player) != self.human_player {
+                    if !self.is_human(self.current_player) {
                         let player_name = self.player_name_string(self.current_player);
                         let message = format!("{} selected which monsters to spawn", player_name,);
                         self.set_message(Some(message), index);
@@ -996,6 +1043,52 @@ impl TorchlitGame {
         self.show_message();
     }
 
+    // Validated version of apply_move for untrusted input (e.g. from a network client)
+    pub fn try_apply_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(action);
+        Ok(())
+    }
+
+    // State as seen by a single player, with other players' hands and torches hidden
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by(human_card_sorter);
+        PlayerView {
+            player,
+            state: self.state.clone(),
+            current_player: self.current_player,
+            lead_player: self.lead_player,
+            dealer: self.dealer,
+            round: self.round,
+            scores: self.scores,
+            winner: self.winner,
+            hand,
+            hand_sizes: [0, 1, 2, 3].map(|p| self.hands[p].len()),
+            torch: self.torches[player],
+            has_torch: [0, 1, 2, 3].map(|p| self.torches[p].is_some()),
+            current_trick: self.current_trick,
+            voids: self.voids.clone(),
+            dungeon_cards: self.dungeon_cards.clone(),
+            player_dungeon_offset: self.player_dungeon_offset,
+            spawnable_cards: self.spawnable_cards.clone(),
+            spawnable_staged: self.spawnable_staged.clone(),
+            legal_moves: if self.winner.is_none() && self.current_player == player {
+                self.get_moves()
+            } else {
+                vec![]
+            },
+        }
+    }
+
     #[inline]
     fn new_change(&mut self) -> usize {
         self.changes.push(vec![]);
@@ -1375,13 +1468,24 @@ impl ismcts::Game for TorchlitGame {
 }
 
 pub fn get_mcts_move(game: &TorchlitGame, iterations: i32, _debug: bool) -> i32 {
+    get_mcts_move_with_threads(game, iterations, 8)
+}
+
+// Servers running many games at once should use fewer threads per search
+pub fn get_mcts_move_with_threads(
+    game: &TorchlitGame,
+    iterations: i32,
+    parallel_threads: usize,
+) -> i32 {
     let mut new_game = game.clone();
     new_game.no_changes = true;
+    // Simulated humans don't need the undo action
+    new_game.human_players = vec![];
     // reset scores for the simulation
     new_game.scores = [0; 4];
     new_game.round = 4; // force evaluation of a single hand
     let mut ismcts = IsmctsHandler::new(new_game);
-    let parallel_threads: usize = 8;
+    let parallel_threads = parallel_threads.max(1);
     ismcts.run_iterations(
         parallel_threads,
         (iterations as f64 / parallel_threads as f64) as usize,
@@ -1400,6 +1504,61 @@ fn human_card_sorter(a: &Card, b: &Card) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_multiplayer_random_game() {
+        let mut game = TorchlitGame::new_with_human_players(vec![0, 2]);
+        game.no_changes = true;
+        let rng = &mut thread_rng();
+        while game.winner.is_none() {
+            let player = game.current_player;
+            let moves = game.view_for(player).legal_moves;
+            assert_eq!(moves, game.get_moves());
+            // Only human players can undo spawn selections
+            assert!(!moves.contains(&UNDO_SPAWN) || game.is_human(player));
+            // Other players can't move out of turn
+            let other = (player + 1) % 4;
+            assert!(game.try_apply_move(other, moves[0]).is_err());
+            let choices: Vec<i32> = moves.into_iter().filter(|m| *m != UNDO_SPAWN).collect();
+            let action = *choices.choose(rng).unwrap();
+            game.try_apply_move(player, action).unwrap();
+        }
+        assert!(game.try_apply_move(game.current_player, 0).is_err());
+    }
+
+    #[test]
+    fn test_view_hides_other_players_cards() {
+        let mut game = TorchlitGame::new_with_human_players(vec![0, 1, 2, 3]);
+        for _ in 0..4 {
+            let action = game.get_moves()[0];
+            game.apply_move(action);
+        }
+        let view = game.view_for(1);
+        let json = serde_json::to_string(&view).unwrap();
+        let hidden = game.hands[0]
+            .iter()
+            .chain(game.hands[2].iter())
+            .chain(game.hands[3].iter())
+            .chain([0, 2, 3].iter().filter_map(|p| game.torches[*p].as_ref()));
+        for card in hidden {
+            assert!(!json.contains(&format!("\"id\":{},", card.id)));
+        }
+        assert_eq!(view.hand.len(), game.hands[1].len());
+        assert_eq!(view.torch, game.torches[1]);
+        assert_eq!(view.has_torch, [true; 4]);
+        assert!(view.legal_moves.is_empty() == (game.current_player != 1));
+    }
+
+    #[test]
+    fn test_ai_move_with_human_players() {
+        let mut game = TorchlitGame::new_with_human_players(vec![0]);
+        while game.current_player == 0 {
+            let action = game.get_moves()[0];
+            game.apply_move(action);
+        }
+        let action = get_mcts_move_with_threads(&game, 100, 2);
+        assert!(game.get_moves().contains(&action));
+    }
 
     #[test]
     fn test_deck() {
