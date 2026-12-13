@@ -164,6 +164,10 @@ pub struct PlayerView {
     pub last_trick: Vec<Option<Card>>,
     pub last_trick_winner: Option<usize>,
     pub last_trick_points: i32,
+    // Who is winning the trick on the table so far (None before the lead)
+    pub trick_leader: Option<usize>,
+    // Points in the cards on the table so far
+    pub trick_points: i32,
     pub tricks_played: usize,
     pub trick_count: usize,
     pub pass_direction: PassDirection,
@@ -477,21 +481,30 @@ impl HeartsGame {
     }
 
     pub fn trick_winner(&self) -> usize {
-        let lead_suit = self.current_trick[self.lead_player].unwrap().suit;
+        self.trick_leader().unwrap()
+    }
+
+    // Who holds the highest card of the led suit among the cards played so far
+    // (None before the lead)
+    pub fn trick_leader(&self) -> Option<usize> {
+        let lead_suit = self.current_trick[self.lead_player]?.suit;
         (0..self.num_players)
-            .filter(|p| self.current_trick[*p].unwrap().suit == lead_suit)
+            .filter(|p| self.current_trick[*p].is_some_and(|c| c.suit == lead_suit))
             .max_by_key(|p| self.current_trick[*p].unwrap().value)
-            .unwrap()
+    }
+
+    // Points in the cards played to the current trick so far
+    pub fn trick_points(&self) -> i32 {
+        self.current_trick
+            .iter()
+            .flatten()
+            .map(|c| c.points())
+            .sum()
     }
 
     fn end_trick(&mut self) {
         let winner = self.trick_winner();
-        let points: i32 = self
-            .current_trick
-            .iter()
-            .flatten()
-            .map(|c| c.points())
-            .sum();
+        let points = self.trick_points();
         self.hand_points[winner] += points;
         self.last_trick = std::mem::replace(&mut self.current_trick, vec![None; self.num_players]);
         self.last_trick_winner = Some(winner);
@@ -567,6 +580,8 @@ impl HeartsGame {
             last_trick: self.last_trick.clone(),
             last_trick_winner: self.last_trick_winner,
             last_trick_points: self.last_trick_points,
+            trick_leader: self.trick_leader(),
+            trick_points: self.trick_points(),
             tricks_played: self.tricks_played,
             trick_count: self.trick_count,
             pass_direction: self.pass_direction,
@@ -856,6 +871,27 @@ mod tests {
         assert_eq!(game.last_trick_winner, Some(2));
         assert_eq!(game.last_trick_points, 15);
         assert_eq!(game.trick_count, 1);
+    }
+
+    #[test]
+    fn test_trick_leader_while_playing() {
+        let mut game = HeartsGame::new(4);
+        game.state = State::Play;
+        game.lead_player = 2;
+        game.current_trick = vec![None; 4];
+        assert_eq!(game.trick_leader(), None);
+        assert_eq!(game.view_for(0).trick_leader, None);
+
+        game.current_trick[2] = Some(card(Suit::Diamonds, 5));
+        assert_eq!(game.trick_leader(), Some(2));
+        // Off-suit cards never take the lead, however high
+        game.current_trick[3] = Some(card(Suit::Spades, QUEEN));
+        assert_eq!(game.trick_leader(), Some(2));
+        game.current_trick[0] = Some(card(Suit::Diamonds, 9));
+
+        let view = game.view_for(1);
+        assert_eq!(view.trick_leader, Some(0));
+        assert_eq!(view.trick_points, 13);
     }
 
     #[test]
