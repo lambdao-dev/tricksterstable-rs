@@ -193,6 +193,49 @@ pub struct PlayerView {
     pub spawnable_staged: Vec<Card>,
     // Empty unless it is this player's turn
     pub legal_moves: Vec<i32>,
+    // Suit that must be followed in the current trick (None if nothing led or a dragon was led)
+    pub lead_suit: Option<Suit>,
+    // Who is winning the trick on the table so far (or won it, while the warden spawns)
+    pub trick_status: Option<TrickOutcome>,
+    // The last trick that was cleared from the table, with the monsters spawned from it
+    pub last_trick: Option<TrickOutcome>,
+    // How the previous hand was scored
+    pub last_hand: Option<HandResult>,
+    // Points each dungeon is currently worth
+    pub dungeon_points: [i32; 8],
+    // Tricks cleared from the table so far this game
+    pub trick_count: usize,
+}
+
+// Outcome of a (possibly partial) trick
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrickOutcome {
+    pub cards: [Option<Card>; 4],
+    pub lead_player: usize,
+    // Player holding the strongest card (dragons beat the led suit, which beats other suits)
+    pub winning_player: usize,
+    pub winning_value: i32,
+    // Every player who played the winning value advances one dungeon
+    pub movers: Vec<usize>,
+    // The player who played the lowest value (the last one in turn order on a tie)
+    pub dungeon_warden: usize,
+    // Monsters the warden put into the dungeons (only once the trick is cleared)
+    pub spawned: Vec<Card>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HandResult {
+    pub round: usize,
+    // The card each player ended the hand with as their torch
+    pub torches: [Card; 4],
+    // A torch stays lit when its value matches the player's dungeon; otherwise it is dropped there
+    pub torch_lit: [bool; 4],
+    // Dungeon each player ended the hand in
+    pub dungeons: [i32; 4],
+    // Points scored this hand (dungeon share + 3 for a lit torch)
+    pub points: [i32; 4],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -246,6 +289,16 @@ pub struct TorchlitGame {
     pub spawnable_cards: Vec<Card>,
     // Cards that have been staged to be spawned
     pub spawnable_staged: Vec<Card>,
+    // Result of the full trick on the table while the warden spawns monsters
+    #[serde(default)]
+    pub completed_trick: Option<TrickOutcome>,
+    // Last trick cleared from the table this hand
+    #[serde(default)]
+    pub last_trick: Option<TrickOutcome>,
+    #[serde(default)]
+    pub last_hand: Option<HandResult>,
+    #[serde(default)]
+    pub trick_count: usize,
 }
 
 impl TorchlitGame {
@@ -313,6 +366,8 @@ impl TorchlitGame {
         ];
         self.spawnable_cards = vec![];
         self.spawnable_staged = vec![];
+        self.completed_trick = None;
+        self.last_trick = None;
         let mut cards = TorchlitGame::deck();
         let shuffle_index = self.new_change();
         let deal_index = self.new_change();
@@ -533,6 +588,7 @@ impl TorchlitGame {
                     }
 
                     let trick_result = self.get_trick_result();
+                    self.completed_trick = self.trick_outcome();
                     let movers = trick_result.movers;
                     let index = self.new_change();
                     for trick_winner in &movers {
@@ -740,6 +796,11 @@ impl TorchlitGame {
         }
 
         // Clear trick
+        self.last_trick = self.completed_trick.take().map(|outcome| TrickOutcome {
+            spawned: self.spawnable_staged.clone(),
+            ..outcome
+        });
+        self.trick_count += 1;
         self.current_trick = [None; 4];
         self.spawnable_staged = vec![];
         self.spawnable_cards = vec![];
@@ -748,6 +809,8 @@ impl TorchlitGame {
             // Score the hand
 
             self.hide_playable();
+            let scores_before = self.scores;
+            let dungeons = self.player_dungeon_offset;
 
             let mut torch_points = [0; 4];
             let mut players_per_space: HashMap<i32, i32> = HashMap::new();
@@ -1006,6 +1069,15 @@ impl TorchlitGame {
                 );
             }
 
+            let torches = [0, 1, 2, 3].map(|p| *self.hands[p].first().unwrap());
+            self.last_hand = Some(HandResult {
+                round: self.round,
+                torches,
+                torch_lit: torches.map(|c| !c.dropped_torch),
+                dungeons,
+                points: [0, 1, 2, 3].map(|p| self.scores[p] - scores_before[p]),
+            });
+
             if self.round >= 3 {
                 // The game is over
                 let max_score = self.scores.iter().max().unwrap();
@@ -1086,7 +1158,53 @@ impl TorchlitGame {
             } else {
                 vec![]
             },
+            lead_suit: match self.state {
+                State::Play => self.get_lead_suit().filter(|s| *s != Suit::Dragon),
+                _ => None,
+            },
+            trick_status: match self.state {
+                State::SpawnMonsters => self.completed_trick.clone(),
+                _ => self.trick_outcome(),
+            },
+            last_trick: self.last_trick.clone(),
+            last_hand: self.last_hand.clone(),
+            dungeon_points: [0, 1, 2, 3, 4, 5, 6, 7]
+                .map(|d| self.dungeon_cards[d].iter().map(|c| c.get_points()).sum()),
+            trick_count: self.trick_count,
         }
+    }
+
+    // Who is winning the trick on the table so far, following the same rules as get_trick_result.
+    // Only meaningful while the trick is being played (the lead player changes once it is complete).
+    pub fn trick_outcome(&self) -> Option<TrickOutcome> {
+        self.get_lead_suit()?;
+        let played: Vec<(usize, Card)> = (0..4)
+            .map(|offset| (self.lead_player + offset) % 4)
+            .filter_map(|p| self.current_trick[p].map(|c| (p, c)))
+            .collect();
+        let (winning_player, winning_card) = *played
+            .iter()
+            .max_by_key(|(_, c)| self.value_for_card(c))
+            .unwrap();
+        let lowest_value = played.iter().map(|(_, c)| c.value).min().unwrap();
+        Some(TrickOutcome {
+            cards: self.current_trick,
+            lead_player: self.lead_player,
+            winning_player,
+            winning_value: winning_card.value,
+            movers: played
+                .iter()
+                .filter(|(_, c)| c.value == winning_card.value)
+                .map(|(p, _)| *p)
+                .collect(),
+            dungeon_warden: played
+                .iter()
+                .filter(|(_, c)| c.value == lowest_value)
+                .last()
+                .unwrap()
+                .0,
+            spawned: vec![],
+        })
     }
 
     #[inline]
@@ -1524,6 +1642,76 @@ mod tests {
             game.try_apply_move(player, action).unwrap();
         }
         assert!(game.try_apply_move(game.current_player, 0).is_err());
+    }
+
+    #[test]
+    fn test_view_trick_feedback() {
+        let mut game = TorchlitGame::new_with_human_players(vec![0, 1, 2, 3]);
+        game.no_changes = true;
+        let rng = &mut thread_rng();
+        let mut tricks = 0;
+        let mut hands = 0;
+        while game.winner.is_none() {
+            let view = game.view_for(game.current_player);
+            if game.state == State::Play && game.current_trick.iter().flatten().count() == 3 {
+                // The live outcome of the last card played matches the engine's trick result
+                let action = *game.get_moves().choose(rng).unwrap();
+                let mut after = game.clone();
+                after.apply_move(action);
+                let mut full = game.clone();
+                let card = *full.hands[full.current_player]
+                    .iter()
+                    .find(|c| c.id == action)
+                    .unwrap();
+                full.current_trick[full.current_player] = Some(card);
+                let expected = full.get_trick_result();
+                let outcome = full.trick_outcome().unwrap();
+                assert_eq!(outcome.winning_value, expected.winning_value);
+                assert_eq!(outcome.dungeon_warden, expected.dungeon_warden);
+                let mut movers = outcome.movers.clone();
+                let mut expected_movers = expected.movers.clone();
+                movers.sort();
+                expected_movers.sort();
+                assert_eq!(movers, expected_movers);
+                // While the warden spawns, the view keeps showing that outcome
+                let spawn_view = after.view_for(after.current_player);
+                assert_eq!(after.state, State::SpawnMonsters);
+                assert_eq!(spawn_view.trick_status, Some(outcome));
+                assert_eq!(after.current_player, expected.dungeon_warden);
+                game = after;
+                continue;
+            }
+            if game.state == State::SpawnMonsters {
+                assert!(view.trick_status.is_some());
+            }
+            let round = game.round;
+            let choices: Vec<i32> = game
+                .get_moves()
+                .into_iter()
+                .filter(|m| *m != UNDO_SPAWN)
+                .collect();
+            let scores_before = game.scores;
+            let was_spawning = game.state == State::SpawnMonsters;
+            let action = *choices.choose(rng).unwrap();
+            let staged = game.spawnable_staged.clone();
+            game.apply_move(action);
+            if was_spawning && action == CONFIRM_SPAWN {
+                tricks += 1;
+                assert_eq!(game.trick_count, tricks);
+                if game.round == round && game.winner.is_none() {
+                    assert_eq!(game.last_trick.as_ref().unwrap().spawned, staged);
+                }
+            }
+            if game.round != round || game.winner.is_some() {
+                hands += 1;
+                let result = game.last_hand.clone().unwrap();
+                assert_eq!(result.round, round);
+                for p in 0..4 {
+                    assert_eq!(result.points[p], game.scores[p] - scores_before[p]);
+                }
+            }
+        }
+        assert_eq!(hands, 3);
     }
 
     #[test]
