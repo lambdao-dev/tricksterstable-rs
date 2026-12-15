@@ -12,11 +12,13 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 const KAIBOSH: i32 = 12;
 const JACK: i32 = 11;
 const MISDEAL: i32 = 100; // high so it can be "bid" anytime
+const PASS: i32 = -1; // low so it never wins the bidding
 
 // Define the card, player, and game state structures based on Kaibosh rules
 
@@ -52,6 +54,24 @@ pub struct KaiboshGame {
     pub scores: [i32; 2],          // team scores
     pub scores_this_hand: [i32; 2], // team scores for current hand (used during search)
     pub score_threshold: i32,
+    // Team that won (0: players 0 and 2, 1: players 1 and 3)
+    #[serde(default)]
+    pub winner: Option<usize>,
+    // Hands scored so far (redeals don't count)
+    #[serde(default)]
+    pub hands_played: usize,
+    // The game also ends after this many hands, when a team is ahead
+    #[serde(default)]
+    pub max_hands: Option<usize>,
+    // Seats played by humans in a multiplayer room
+    #[serde(default)]
+    pub human_players: Vec<usize>,
+    // Tricks completed this game
+    #[serde(default)]
+    pub trick_count: usize,
+    // The last completed trick and who won it
+    #[serde(default)]
+    pub last_trick: Option<([Option<Card>; 4], usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -104,7 +124,7 @@ impl KaiboshGame {
             HashSet::new(),
             HashSet::new(),
         ];
-        self.scores = [0, 0];
+        self.tricks_taken = [0, 0];
         self.scores_this_hand = [0, 0];
     }
 
@@ -151,11 +171,12 @@ impl KaiboshGame {
             self.lead_card = Some(card);
         }
         self.hands[self.current_player].retain(|c: &Card| *c != card);
-        if self.lead_card.is_some() && card.suit != self.lead_card.unwrap().suit {
+        let lead_suit = self.suit_of(&self.lead_card.unwrap());
+        if self.suit_of(&card) != lead_suit {
             // if the player didn't follow suit then they have revealed a void
             // which is used when determining which cards a player might have
             // during simulations
-            self.voids[self.current_player].insert(self.lead_card.unwrap().suit);
+            self.voids[self.current_player].insert(lead_suit);
         }
         self.current_trick[self.current_player] = Some(card);
         self.current_player = (self.current_player + 1) % 4;
@@ -165,6 +186,14 @@ impl KaiboshGame {
         }
         // TODO - animate trick to table
         self.check_trick_and_hand_end()
+    }
+
+    // The suit a card counts as: the left bower belongs to the trump suit
+    pub fn suit_of(&self, card: &Card) -> Suit {
+        match self.trump {
+            Some(trump) if card.value == JACK && same_color(trump, card.suit) => trump,
+            _ => card.suit,
+        }
     }
 
     fn check_trick_and_hand_end(&mut self) {
@@ -183,12 +212,12 @@ impl KaiboshGame {
             // trick is over
 
             let trick_winner = get_winner(
-                self.lead_card.unwrap().suit,
+                self.suit_of(&self.lead_card.unwrap()),
                 self.trump.unwrap(),
                 &self.current_trick,
             );
-            let _winning_card =
-                self.current_trick[trick_winner].expect("there has to be a trick_winner card");
+            self.trick_count += 1;
+            self.last_trick = Some((self.current_trick, trick_winner));
             self.current_trick = [None; 4];
             self.lead_card = None;
             self.tricks_taken[trick_winner % 2] += 1;
@@ -198,9 +227,14 @@ impl KaiboshGame {
             // check if hand is over
             if self.hands.iter().filter(|hand| hand.is_empty()).count() >= 3 {
                 self.calculate_scores();
+                self.hands_played += 1;
                 // check for end of game
                 if self.game_over() {
-                    // Animate game end - declare winner
+                    self.winner = Some(if self.scores[0] > self.scores[1] {
+                        0
+                    } else {
+                        1
+                    });
                     return;
                 }
                 // Prepare for a new hand if the game continues
@@ -210,15 +244,16 @@ impl KaiboshGame {
         }
     }
 
+    // A team reached the threshold, or the last hand was played, and a team
+    // is ahead (a tie plays another hand)
     fn game_over(&self) -> bool {
-        if self
-            .scores
-            .iter()
-            .any(|&score| score >= self.score_threshold)
-        {
-            return true;
-        }
-        false
+        let last_hand = self.max_hands.map_or(false, |max| self.hands_played >= max);
+        (last_hand
+            || self
+                .scores
+                .iter()
+                .any(|&score| score >= self.score_threshold))
+            && self.scores[0] != self.scores[1]
     }
 
     fn check_for_misdeal(&self, player: usize) -> bool {
@@ -229,9 +264,12 @@ impl KaiboshGame {
     }
 
     fn bid(&mut self, bid: Option<i32>) {
-        if bid.is_some() && bid.unwrap() <= self.bids.iter().filter_map(|&b| b).max().unwrap_or(0) {
+        // None is a pass too
+        let value = bid.unwrap_or(PASS);
+        if value != PASS && value <= self.bids.iter().filter_map(|&b| b).max().unwrap_or(0) {
             panic!("bid must increase");
         }
+        let bid = Some(value);
 
         self.bids[self.current_player] = bid;
         if bid == Some(KAIBOSH) {
@@ -245,7 +283,6 @@ impl KaiboshGame {
         if bid == Some(MISDEAL) {
             // redeal - dealer moves to the next player - no score
             // TODO: animation or dialog informing of the misdeal
-            self.dealer = (self.dealer + 1) % 4;
             self.new_hand();
             return;
         }
@@ -253,6 +290,11 @@ impl KaiboshGame {
         self.current_player = (self.current_player + 1) % 4;
         if self.bids[self.current_player].is_some() {
             // everyone bid
+            if self.bids.iter().all(|&b| b == Some(PASS)) {
+                // nobody bid: the deal moves on
+                self.new_hand();
+                return;
+            }
             let bidder = self
                 .bids
                 .iter()
@@ -269,21 +311,23 @@ impl KaiboshGame {
 
     pub fn bidding_options(self: &KaiboshGame) -> Vec<i32> {
         let max_bid = self.bids.iter().filter_map(|&b| b).max().unwrap_or(0);
-        let mut bids: Vec<i32> = (0..=6).collect();
+        let mut bids: Vec<i32> = (1..=6).collect();
         if self.check_for_misdeal(self.current_player) {
             bids.push(MISDEAL);
         }
         bids.push(KAIBOSH);
         bids.retain(|bid| *bid > max_bid);
+        bids.push(PASS);
         bids
     }
 
     fn play_options(&self) -> Vec<i32> {
         let actions: Vec<i32>;
         if let Some(lead_card) = self.lead_card {
+            let lead_suit = self.suit_of(&lead_card);
             actions = self.hands[self.current_player]
                 .iter()
-                .filter(|c| c.suit == lead_card.suit)
+                .filter(|c| self.suit_of(c) == lead_suit)
                 .map(|c| c.id)
                 .collect();
             if !actions.is_empty() {
@@ -435,6 +479,11 @@ impl ismcts::Game for KaiboshGame {
 
     fn randomize_determination(&mut self, _observer: Self::PlayerTag) {
         let rng = &mut thread_rng();
+        // Only the trump suit is read while hands are shuffled
+        let game = KaiboshGame {
+            trump: self.trump,
+            ..Default::default()
+        };
 
         for p1 in 0..4 {
             for p2 in 0..4 {
@@ -453,7 +502,7 @@ impl ismcts::Game for KaiboshGame {
 
                 // allow swapping of any cards that are not in the combined void set
                 shuffle_and_divide_matching_cards(
-                    |c: &Card| !combined_voids.contains(&c.suit),
+                    |c: &Card| !combined_voids.contains(&game.suit_of(c)),
                     &mut new_hands,
                     rng,
                 );
@@ -497,6 +546,274 @@ impl ismcts::Game for KaiboshGame {
                 Some(0.2 + (0.8 * score))
             }
         }
+    }
+}
+
+// State as seen by one player in a multiplayer room
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: GameState,
+    pub current_player: usize,
+    pub dealer: usize,
+    // Only this player's hand is visible
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; 4],
+    // -1 is a pass, 12 a kaibosh
+    pub bids: [Option<i32>; 4],
+    pub bidder: Option<usize>,
+    pub high_bid: Option<i32>,
+    pub trump: Option<Suit>,
+    pub lead_suit: Option<Suit>,
+    // The bidder's partner during a kaibosh (they don't play)
+    pub sitting_out: Option<usize>,
+    pub current_trick: [Option<Card>; 4],
+    pub last_trick: Option<([Option<Card>; 4], usize)>,
+    // Per team: seats 0 and 2 are team 0, seats 1 and 3 team 1
+    pub tricks_taken: [i32; 2],
+    pub scores: [i32; 2],
+    pub score_threshold: i32,
+    pub hands_played: usize,
+    pub max_hands: Option<usize>,
+    pub winner: Option<usize>,
+    pub trick_count: usize,
+    // Empty unless this player can move now
+    pub legal_moves: Vec<i32>,
+}
+
+impl KaiboshGame {
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by_key(|c| (self.suit_of(c) as usize, c.value));
+        let mine = self.winner.is_none() && player == self.current_player;
+        PlayerView {
+            player,
+            state: self.state,
+            current_player: self.current_player,
+            dealer: self.dealer,
+            hand,
+            hand_sizes: [0, 1, 2, 3].map(|p| self.hands[p].len()),
+            bids: self.bids,
+            bidder: self.bidder,
+            high_bid: self.high_bid,
+            trump: self.trump,
+            lead_suit: self.lead_card.map(|c| self.suit_of(&c)),
+            sitting_out: self.sitting_out(),
+            current_trick: self.current_trick,
+            last_trick: self.last_trick,
+            tricks_taken: self.tricks_taken,
+            scores: self.scores,
+            score_threshold: self.score_threshold,
+            hands_played: self.hands_played,
+            max_hands: self.max_hands,
+            winner: self.winner,
+            trick_count: self.trick_count,
+            legal_moves: if mine { self.get_moves() } else { vec![] },
+        }
+    }
+
+    fn sitting_out(&self) -> Option<usize> {
+        match (self.state, self.high_bid, self.bidder) {
+            (GameState::Play, Some(KAIBOSH), Some(bidder)) => Some((bidder + 2) % 4),
+            _ => None,
+        }
+    }
+}
+
+fn bid_label(bid: i32) -> String {
+    match bid {
+        PASS => "pass".to_string(),
+        KAIBOSH => "kaibosh".to_string(),
+        MISDEAL => "misdeal".to_string(),
+        _ => bid.to_string(),
+    }
+}
+
+impl Suit {
+    fn symbol(&self) -> &'static str {
+        match self {
+            Suit::Hearts => "♥",
+            Suit::Diamonds => "♦",
+            Suit::Clubs => "♣",
+            Suit::Spades => "♠",
+        }
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let value = match self.value {
+            JACK => "J".to_string(),
+            12 => "Q".to_string(),
+            13 => "K".to_string(),
+            14 => "A".to_string(),
+            v => v.to_string(),
+        };
+        TableCard {
+            id: self.id,
+            label: format!("{}{}", value, self.suit.symbol()),
+            suit: format!("{:?}", self.suit).to_lowercase(),
+        }
+    }
+}
+
+// Rooms end after this many hands if no team reached the threshold first
+const ROOM_MAX_HANDS: usize = 12;
+
+// The suits trump can be named, in the order of the NameTrump moves
+const TRUMP_CHOICES: [Suit; 4] = [Suit::Clubs, Suit::Diamonds, Suit::Hearts, Suit::Spades];
+
+impl RoomGame for KaiboshGame {
+    const ID: &'static str = "kaibosh";
+    const NAME: &'static str = "Kaibosh";
+    const PLAYER_COUNTS: &'static [usize] = &[4];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        let mut game = Self::new();
+        // Start with a random deal instead of always letting seat 0 bid first
+        game.dealer = rand::Rng::gen_range(&mut thread_rng(), 0..4);
+        game.new_hand();
+        game.human_players = human_players;
+        game.max_hands = Some(ROOM_MAX_HANDS);
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        4
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            current_is_human: self.human_players.contains(&self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .map(|&action| match self.state {
+                GameState::Bidding => TableMove::new(
+                    action,
+                    match action {
+                        PASS => "Pass".to_string(),
+                        KAIBOSH => "Kaibosh (take all 6 tricks alone)".to_string(),
+                        MISDEAL => "Call a misdeal".to_string(),
+                        n => format!("Bid {}", n),
+                    },
+                ),
+                GameState::NameTrump => {
+                    let suit = TRUMP_CHOICES[action as usize];
+                    TableMove::new(action, format!("Name {} {:?} trump", suit.symbol(), suit))
+                }
+                GameState::Play => TableMove::card(action, &hand),
+            })
+            .collect();
+        let team = player % 2;
+        let action = match self.state {
+            GameState::Bidding => "Bid how many tricks your team will take, or pass".to_string(),
+            GameState::NameTrump => format!("Player {} names trump", self.current_player + 1),
+            GameState::Play => "Play a card".to_string(),
+        };
+        let bids: Vec<String> = (0..4)
+            .filter_map(|p| self.bids[p].map(|b| format!("player {} {}", p + 1, bid_label(b))))
+            .collect();
+        let mut details = vec![action];
+        if !bids.is_empty() {
+            details.push(format!("Bids: {}", bids.join(", ")));
+        }
+        if let (Some(bidder), Some(bid)) = (self.bidder, self.high_bid) {
+            details.push(format!(
+                "Player {} won the bid with {}",
+                bidder + 1,
+                bid_label(bid)
+            ));
+        }
+        if let Some(trump) = self.trump {
+            details.push(format!(
+                "Trump: {} {:?} (the other jack of its colour counts as trump)",
+                trump.symbol(),
+                trump
+            ));
+        }
+        if let Some(out) = view.sitting_out {
+            details.push(format!("Player {} sits out this hand", out + 1));
+        }
+        details.push(format!(
+            "Tricks: your team {}, opponents {}",
+            self.tricks_taken[team],
+            self.tricks_taken[1 - team]
+        ));
+        let end = match self.max_hands {
+            Some(max) => format!(
+                "Hand {} of {}: the first team to {} wins, or the team ahead after the last hand",
+                (self.hands_played + 1).min(max),
+                max,
+                self.score_threshold
+            ),
+            None => format!("First team to {} wins", self.score_threshold),
+        };
+        details.push(format!(
+            "Your partner is player {}. {}",
+            (player + 2) % 4 + 1,
+            end
+        ));
+        Table {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            winners: match self.winner {
+                Some(t) => vec![t, t + 2],
+                None => vec![],
+            },
+            prompt: details.join(". "),
+            hand,
+            trick: self
+                .current_trick
+                .iter()
+                .map(|c| c.map(|c| c.table_card()))
+                .collect(),
+            last_trick: self.last_trick.map(|(cards, winner)| LastTrick {
+                cards: cards.iter().map(|c| c.map(|c| c.table_card())).collect(),
+                winner,
+            }),
+            scores: (0..4).map(|p| self.scores[p % 2]).collect(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(Some(action));
+        Ok(())
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        let mut game = self.clone();
+        // Evaluate a single hand, as get_mcts_move does
+        game.score_threshold = -10000;
+        let mut ismcts = IsmctsHandler::new(game);
+        ismcts.run_iterations(threads, (iterations / threads).max(1));
+        ismcts.best_move().expect("should have a move to make")
     }
 }
 
@@ -622,7 +939,7 @@ mod tests {
     fn test_bid_function_handles_pass() {
         let mut game = KaiboshGame::new();
         game.bid(None); // Player 0 passes
-        assert_eq!(game.bids[0], None);
+        assert_eq!(game.bids[0], Some(PASS));
         assert_eq!(game.current_player, 1); // Should move to the next player
     }
 
@@ -967,8 +1284,9 @@ fn test_bid_with_misdeal_advances_game_state() {
         GameState::Bidding,
         "Game state should be reset to Bidding after a misdeal"
     );
+    // The dealer starts as player 3, so the next one is player 0
     assert_eq!(
-        game.dealer, 1,
+        game.dealer, 0,
         "Dealer should advance to the next player after a misdeal"
     );
 }
@@ -1010,4 +1328,79 @@ fn test_no_misdeal_with_insufficient_nines_or_tens() {
         },
     ];
     assert!(!game.check_for_misdeal(game.current_player));
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    fn card(value: i32, suit: Suit, id: i32) -> Card {
+        Card { value, suit, id }
+    }
+
+    #[test]
+    fn scores_carry_over_and_tricks_reset_between_hands() {
+        let mut game = KaiboshGame::new();
+        game.scores = [10, 4];
+        game.tricks_taken = [3, 3];
+        game.new_hand();
+        assert_eq!(game.scores, [10, 4]);
+        assert_eq!(game.tricks_taken, [0, 0]);
+    }
+
+    #[test]
+    fn every_player_may_pass_and_all_passing_redeals() {
+        let mut game = KaiboshGame::new();
+        let dealer = game.dealer;
+        game.apply_move(Some(2));
+        for _ in 0..3 {
+            assert!(game.get_moves().contains(&PASS));
+            game.apply_move(Some(PASS));
+        }
+        assert_eq!(game.state, GameState::NameTrump);
+        assert_eq!(game.high_bid, Some(2));
+
+        let mut game = KaiboshGame::new();
+        for _ in 0..4 {
+            game.apply_move(Some(PASS));
+        }
+        assert_eq!(game.state, GameState::Bidding);
+        assert!(game.bids.iter().all(|b| b.is_none()));
+        assert_eq!(game.dealer, (dealer + 1) % 4);
+    }
+
+    #[test]
+    fn the_left_bower_follows_trump() {
+        let mut game = KaiboshGame::new();
+        game.state = GameState::Play;
+        game.trump = Some(Suit::Clubs);
+        game.lead_card = Some(card(14, Suit::Clubs, 100));
+        game.current_trick[3] = game.lead_card;
+        game.current_player = 0;
+        // The jack of spades is a club when clubs are trump
+        game.hands[0] = vec![card(JACK, Suit::Spades, 0), card(10, Suit::Spades, 1)];
+        assert_eq!(game.get_moves(), vec![0]);
+        // A spade lead can't be followed with it
+        game.lead_card = Some(card(14, Suit::Spades, 100));
+        assert_eq!(game.get_moves(), vec![1]);
+    }
+
+    #[test]
+    fn the_game_ends_when_a_team_reaches_the_threshold_ahead() {
+        let mut game = KaiboshGame::new();
+        game.scores = [25, 25];
+        assert!(!game.game_over());
+        game.scores = [27, 25];
+        assert!(game.game_over());
+    }
+
+    #[test]
+    fn rooms_end_after_the_last_hand_when_a_team_is_ahead() {
+        let mut game = <KaiboshGame as RoomGame>::new_room(4, vec![]);
+        game.hands_played = ROOM_MAX_HANDS;
+        game.scores = [3, 3];
+        assert!(!game.game_over());
+        game.scores = [3, -2];
+        assert!(game.game_over());
+    }
 }

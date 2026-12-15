@@ -16,6 +16,7 @@ use crate::games::cincosverdes::CincosVerdesGame;
 use crate::games::dealers_dilemma;
 use crate::games::hearts::HeartsGame;
 use crate::games::hotdog::HotdogGame;
+use crate::games::kaibosh::KaiboshGame;
 use crate::games::kansascity::KansasCityGame;
 use crate::games::otter1p::OtterGame;
 use crate::games::pala::PalaGame;
@@ -36,6 +37,7 @@ pub static ROOM_GAMES: &[&dyn RoomEngine] = &[
     &Engine::<dealers_dilemma::Game>(PhantomData),
     &Engine::<HeartsGame>(PhantomData),
     &Engine::<HotdogGame>(PhantomData),
+    &Engine::<KaiboshGame>(PhantomData),
     &Engine::<KansasCityGame>(PhantomData),
     &Engine::<OtterGame>(PhantomData),
     &Engine::<PalaGame>(PhantomData),
