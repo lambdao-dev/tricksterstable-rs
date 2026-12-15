@@ -18,6 +18,8 @@ use rand::thread_rng;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
+
 const PLAYER_COUNT: usize = 4;
 const HAND_SIZE: usize = 12;
 const ROUNDS: usize = 4;
@@ -206,7 +208,22 @@ pub struct ThreeTrickyPigsGame {
     pub changes: Vec<Vec<Change>>,
     /// Winner of the game (if game over)
     pub winner: Option<usize>,
+    /// Seats played by humans in a multiplayer room
+    #[serde(default)]
+    pub human_players: Vec<usize>,
+    /// Tricks completed this game
+    #[serde(default)]
+    pub trick_count: usize,
+    /// The last completed trick (regular, huff and puff cards) and who won it
+    #[serde(default)]
+    pub last_trick: Option<(TrickCards, usize)>,
+    /// Everyone's bid and tricks won in the last round, revealed when it ended
+    #[serde(default)]
+    pub last_round: Option<([Option<Bid>; PLAYER_COUNT], [usize; PLAYER_COUNT])>,
 }
+
+/// The regular, huff and puff card each player put in a trick
+pub type TrickCards = [[Option<Card>; PLAYER_COUNT]; 3];
 
 impl ThreeTrickyPigsGame {
     /// Create a new game with shuffled and dealt cards
@@ -982,6 +999,15 @@ impl ThreeTrickyPigsGame {
 
                         // Update trick count for winner
                         self.tricks_won[winner] += 1;
+                        self.trick_count += 1;
+                        self.last_trick = Some((
+                            [
+                                self.current_trick_regular,
+                                self.current_trick_huff,
+                                self.current_trick_puff,
+                            ],
+                            winner,
+                        ));
 
                         let trick_index = self.new_change();
                         // For player 0, always show tricks/bid format
@@ -1089,6 +1115,7 @@ impl ThreeTrickyPigsGame {
     /// Shows each player one by one with their bid card and leftover modifiers
     #[allow(clippy::needless_range_loop)]
     pub fn end_round(&mut self) {
+        self.last_round = Some((self.bids, self.tricks_won));
         // Calculate scores for each player first (we need these for the display)
         let old_scores = self.scores;
         let mut player_scores_breakdown: [(i32, i32, i32); PLAYER_COUNT] =
@@ -1414,6 +1441,294 @@ impl ismcts::Game for ThreeTrickyPigsGame {
 }
 
 /// Get the best move using ISMCTS
+// State as seen by one player in a multiplayer room
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: State,
+    pub current_player: usize,
+    pub lead_player: usize,
+    pub current_round: usize,
+    pub scores: [i32; PLAYER_COUNT],
+    pub winner: Option<usize>,
+    // Only this player's hand is visible
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; PLAYER_COUNT],
+    // Bids are secret until the round ends: this player sees their own
+    pub bid: Option<Bid>,
+    pub bid_placed: [bool; PLAYER_COUNT],
+    // The bid this player is confirming
+    pub selected_bid: Option<Bid>,
+    pub wolf_suit_broken: bool,
+    pub current_trick_regular: [Option<Card>; PLAYER_COUNT],
+    pub current_trick_huff: [Option<Card>; PLAYER_COUNT],
+    pub current_trick_puff: [Option<Card>; PLAYER_COUNT],
+    pub last_trick: Option<(TrickCards, usize)>,
+    pub tricks_won: [usize; PLAYER_COUNT],
+    pub last_round: Option<([Option<Bid>; PLAYER_COUNT], [usize; PLAYER_COUNT])>,
+    pub trick_count: usize,
+    // Empty unless this player can move now
+    pub legal_moves: Vec<i32>,
+}
+
+impl ThreeTrickyPigsGame {
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by_key(|c| (c.suit as usize, c.value));
+        let mine = self.winner.is_none() && player == self.current_player;
+        PlayerView {
+            player,
+            state: self.state,
+            current_player: self.current_player,
+            lead_player: self.lead_player,
+            current_round: self.current_round.min(ROUNDS),
+            scores: self.scores,
+            winner: self.winner,
+            hand,
+            hand_sizes: [0, 1, 2, 3].map(|p| self.hands[p].len()),
+            bid: self.bids[player],
+            bid_placed: [0, 1, 2, 3].map(|p| self.bids[p].is_some()),
+            selected_bid: if mine { self.selected_bid } else { None },
+            wolf_suit_broken: self.wolf_suit_broken,
+            current_trick_regular: self.current_trick_regular,
+            current_trick_huff: self.current_trick_huff,
+            current_trick_puff: self.current_trick_puff,
+            last_trick: self.last_trick,
+            tricks_won: self.tricks_won,
+            last_round: self.last_round,
+            trick_count: self.trick_count,
+            legal_moves: if mine { self.get_moves() } else { vec![] },
+        }
+    }
+
+    // Every seat with the top score once the game is over (ties share the win)
+    fn winners(&self) -> Vec<usize> {
+        if self.winner.is_none() {
+            return vec![];
+        }
+        let best = *self.scores.iter().max().unwrap();
+        (0..PLAYER_COUNT)
+            .filter(|&p| self.scores[p] == best)
+            .collect()
+    }
+
+    // One card per seat: the regular card with any huff and puff added to it
+    fn table_trick(cards: &TrickCards) -> Vec<Option<TableCard>> {
+        let [regular, huff, puff] = cards;
+        (0..PLAYER_COUNT)
+            .map(|p| {
+                let modifiers: Vec<Card> = [huff[p], puff[p]].into_iter().flatten().collect();
+                let base = regular[p].or(modifiers.first().copied())?;
+                let mut table = base.table_card();
+                let extra: Vec<String> = modifiers
+                    .iter()
+                    .filter(|c| c.id != base.id)
+                    .map(|c| c.table_card().label)
+                    .collect();
+                if regular[p].is_none() {
+                    table.label = format!(
+                        "{} (more to come)",
+                        [vec![table.label], extra].concat().join(" + ")
+                    );
+                } else if !extra.is_empty() {
+                    let total: i32 = base.value + modifiers.iter().map(|c| c.value).sum::<i32>();
+                    table.label = format!("{} + {} = {}", table.label, extra.join(" + "), total);
+                }
+                Some(table)
+            })
+            .collect()
+    }
+}
+
+impl Bid {
+    fn description(&self) -> &'static str {
+        match self {
+            Bid::Sleep => "Sleep (win no tricks: +12)",
+            Bid::Play => "Play (win exactly 2 tricks: +7)",
+            Bid::Work => "Work (win 3 or more tricks: +3)",
+            Bid::Eat => "Eat (win the most tricks alone: double your tricks)",
+        }
+    }
+
+    fn from_index(index: i32) -> Bid {
+        match index {
+            0 => Bid::Sleep,
+            1 => Bid::Play,
+            2 => Bid::Work,
+            _ => Bid::Eat,
+        }
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let suit = format!("{:?}", self.suit);
+        TableCard {
+            id: self.id,
+            label: format!("{} {}", suit, self.value),
+            suit: suit.to_lowercase(),
+        }
+    }
+}
+
+impl RoomGame for ThreeTrickyPigsGame {
+    const ID: &'static str = "threetrickypigs";
+    const NAME: &'static str = "3 Tricky Pigs";
+    const PLAYER_COUNTS: &'static [usize] = &[4];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        let starting_player = thread_rng().gen_range(0..PLAYER_COUNT);
+        // Animations stay on: with no_changes set the engine ends a round
+        // early, which is only meant for simulations. Rooms drop them after
+        // each move instead.
+        let mut game = ThreeTrickyPigsGame {
+            current_round: 1,
+            lead_player: starting_player,
+            current_player: starting_player,
+            // Humans confirm their bid and may take back staged huff and puff cards
+            undo_players: human_players.iter().copied().collect(),
+            human_players,
+            ..Default::default()
+        };
+        game.deal(true);
+        game.changes = vec![];
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        PLAYER_COUNT
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            current_is_human: self.human_players.contains(&self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .filter(|&&action| {
+                // Any bid confirms the selected one: offer it once
+                self.state != State::BidConfirm
+                    || action == UNDO
+                    || self.selected_bid.map(|b| b.to_index()) == Some(action)
+            })
+            .map(|&action| match self.state {
+                _ if action == UNDO => TableMove::new(action, "Undo"),
+                State::Bid => TableMove::new(action, Bid::from_index(action).description()),
+                State::BidConfirm => TableMove::new(
+                    action,
+                    format!("Confirm {}", Bid::from_index(action).description()),
+                ),
+                State::Play => {
+                    let mut m = TableMove::card(action, &hand);
+                    let card = view.hand.iter().find(|c| c.id == action);
+                    if card.map_or(false, |c| !c.is_regular()) {
+                        m.label = format!("Add {} to your next card", m.label);
+                    }
+                    m
+                }
+            })
+            .collect();
+        let action = match self.state {
+            State::Bid => "Pick a secret bid".to_string(),
+            State::BidConfirm => "Confirm your bid, or undo".to_string(),
+            State::Play if self.current_player == player && self.can_undo() => {
+                "Play a card; you may first add a huff and a puff to raise its value".to_string()
+            }
+            State::Play => "Play a card".to_string(),
+        };
+        let tricks: Vec<String> = (0..PLAYER_COUNT)
+            .map(|p| format!("player {} {}", p + 1, self.tricks_won[p]))
+            .collect();
+        let mut details = vec![
+            action,
+            format!("Round {} of {}", view.current_round, ROUNDS),
+            format!(
+                "Your bid: {}",
+                view.bid.map(|b| b.description()).unwrap_or("none yet")
+            ),
+            format!("Tricks: {}", tricks.join(", ")),
+            "Lowest card wins unless a wolf is played, then highest. Each trick scores 1, each huff or puff left in hand -1"
+                .to_string(),
+        ];
+        if self.wolf_suit_broken {
+            details.push("Wolves are broken".to_string());
+        }
+        if let Some((bids, tricks)) = self.last_round {
+            let summary: Vec<String> = (0..PLAYER_COUNT)
+                .map(|p| {
+                    format!(
+                        "player {} bid {} and won {}",
+                        p + 1,
+                        bids[p].map(|b| b.to_display_string()).unwrap_or("-"),
+                        tricks[p]
+                    )
+                })
+                .collect();
+            details.push(format!("Last round: {}", summary.join("; ")));
+        }
+        Table {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            winners: self.winners(),
+            prompt: details.join(". "),
+            hand,
+            trick: Self::table_trick(&[
+                self.current_trick_regular,
+                self.current_trick_huff,
+                self.current_trick_puff,
+            ]),
+            last_trick: self.last_trick.map(|(cards, winner)| LastTrick {
+                cards: Self::table_trick(&cards),
+                winner,
+            }),
+            scores: self.scores.to_vec(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(action);
+        // The mobile app's animations aren't used by rooms
+        self.changes = vec![];
+        Ok(())
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        let mut game = self.clone();
+        game.no_changes = true;
+        // Simulated players neither confirm bids nor undo
+        game.undo_players = HashSet::new();
+        let mut ismcts = IsmctsHandler::new(game);
+        ismcts.run_iterations(threads, (iterations / threads).max(1));
+        ismcts.best_move().expect("should have a move to make")
+    }
+}
+
 pub fn get_mcts_move(game: &ThreeTrickyPigsGame, iterations: i32) -> i32 {
     let mut new_game = game.clone();
     new_game.no_changes = true;
@@ -2993,6 +3308,7 @@ mod tests {
             no_changes: true,
             changes: vec![],
             winner: None,
+            ..Default::default()
         };
 
         // Player 0 plays their card
@@ -3084,6 +3400,7 @@ mod tests {
             no_changes: true,
             changes: vec![],
             winner: None,
+            ..Default::default()
         };
 
         // MCTS should complete without hanging
@@ -3903,5 +4220,30 @@ mod tests {
             "Voids should be cleared between rounds. Got: {:?}",
             game.voids
         );
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn room_bids_are_secret_until_the_round_ends() {
+        let mut game = <ThreeTrickyPigsGame as RoomGame>::new_room(4, vec![0, 1, 2, 3]);
+        let player = game.current_player;
+        game.try_room_move(player, 3).unwrap();
+        // Any bid move confirms; the table offers the selected one and undo
+        let moves: Vec<i32> = game
+            .table(player)
+            .legal_moves
+            .iter()
+            .map(|m| m.action)
+            .collect();
+        assert_eq!(moves, vec![3, UNDO]);
+        game.try_room_move(player, 3).unwrap();
+        assert_eq!(game.view_for(player).bid, Some(Bid::Eat));
+        let other = (player + 1) % 4;
+        assert_eq!(game.view_for(other).bid, None);
+        assert!(game.view_for(other).bid_placed[player]);
     }
 }

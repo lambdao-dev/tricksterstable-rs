@@ -4,10 +4,12 @@ Designer: Taiki Shinzawa
 */
 
 use enum_iterator::Sequence;
+use ismcts::IsmctsHandler;
 use rand::prelude::SliceRandom;
 use rand::{thread_rng, Rng};
 use serde::{Deserialize, Serialize};
 
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 const PLAYER_COUNT: usize = 4;
@@ -142,6 +144,15 @@ pub struct CincosVerdesGame {
     pub selected_card: Option<Card>,     // Card selected by human player (for play style choice)
     pub green_five_available: bool,      // Whether selected card can be played as green 5
     pub face_down_cards: [Vec<Card>; PLAYER_COUNT], // Cards played face-down per player (hidden info for ISMCTS)
+    // Seats played by humans in a multiplayer room
+    #[serde(default)]
+    pub human_players: Vec<usize>,
+    // Tricks completed this game
+    #[serde(default)]
+    pub trick_count: usize,
+    // The last completed trick, which of its cards were face down, and who won it
+    #[serde(default)]
+    pub last_trick: Option<([Option<Card>; PLAYER_COUNT], [bool; PLAYER_COUNT], usize)>,
 }
 
 impl CincosVerdesGame {
@@ -664,6 +675,9 @@ impl CincosVerdesGame {
             );
         }
 
+        self.trick_count += 1;
+        self.last_trick = Some((self.current_trick, self.played_face_down, trick_winner));
+
         // Reset for next trick
         self.current_trick = [None; PLAYER_COUNT];
         self.played_face_down = [false; PLAYER_COUNT];
@@ -1076,6 +1090,263 @@ impl CincosVerdesGame {
                 ..Default::default()
             },
         );
+    }
+}
+
+// A card in the trick as one player sees it: another player's face-down
+// card is only known to be a green 5
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrickCard {
+    // None when face down and not this player's
+    pub card: Option<Card>,
+    pub face_down: bool,
+}
+
+// State as seen by one player in a multiplayer room
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: State,
+    pub current_player: usize,
+    pub lead_player: usize,
+    pub dealer: usize,
+    pub round: i32,
+    pub scores: [i32; PLAYER_COUNT],
+    pub winner: Option<usize>,
+    // Only this player's hand is visible
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; PLAYER_COUNT],
+    pub current_trick: [Option<TrickCard>; PLAYER_COUNT],
+    pub last_trick: Option<([Option<TrickCard>; PLAYER_COUNT], usize)>,
+    // Sum of the winning cards each player took this hand (aim for 25, not more)
+    pub trick_sums: [i32; PLAYER_COUNT],
+    pub carry_over_bonus: i32,
+    pub green_five_played: bool,
+    // Cards this player played face down this hand
+    pub face_down_cards: Vec<Card>,
+    pub voids: [Vec<Suit>; PLAYER_COUNT],
+    pub trick_count: usize,
+    // Empty unless this player can move now
+    pub legal_moves: Vec<i32>,
+}
+
+impl CincosVerdesGame {
+    fn trick_as_seen_by(
+        player: usize,
+        cards: &[Option<Card>; PLAYER_COUNT],
+        face_down: &[bool; PLAYER_COUNT],
+    ) -> [Option<TrickCard>; PLAYER_COUNT] {
+        [0, 1, 2, 3].map(|p| {
+            cards[p].map(|card| TrickCard {
+                card: if face_down[p] && p != player {
+                    None
+                } else {
+                    Some(card)
+                },
+                face_down: face_down[p],
+            })
+        })
+    }
+
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by(|a, b| a.suit.cmp(&b.suit).then(b.value.cmp(&a.value)));
+        let mine = self.winner.is_none() && player == self.current_player;
+        PlayerView {
+            player,
+            state: self.state,
+            current_player: self.current_player,
+            lead_player: self.lead_player,
+            dealer: self.dealer,
+            round: self.round,
+            scores: self.scores,
+            winner: self.winner,
+            hand,
+            hand_sizes: [0, 1, 2, 3].map(|p| self.hands[p].len()),
+            current_trick: Self::trick_as_seen_by(
+                player,
+                &self.current_trick,
+                &self.played_face_down,
+            ),
+            last_trick: self.last_trick.map(|(cards, face_down, winner)| {
+                (Self::trick_as_seen_by(player, &cards, &face_down), winner)
+            }),
+            trick_sums: self.trick_sums,
+            carry_over_bonus: self.carry_over_bonus,
+            green_five_played: self.green_five_played,
+            face_down_cards: self.face_down_cards[player].clone(),
+            voids: self.voids.clone(),
+            trick_count: self.trick_count,
+            legal_moves: if mine { self.get_moves() } else { vec![] },
+        }
+    }
+
+    // Every seat with the top score once the game is over (ties share the win)
+    fn winners(&self) -> Vec<usize> {
+        if self.winner.is_none() {
+            return vec![];
+        }
+        let best = *self.scores.iter().max().unwrap();
+        (0..PLAYER_COUNT)
+            .filter(|&p| self.scores[p] == best)
+            .collect()
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let suit = format!("{:?}", self.suit);
+        TableCard {
+            id: self.id,
+            label: format!("{} {}", suit, self.value),
+            suit: suit.to_lowercase(),
+        }
+    }
+}
+
+impl TrickCard {
+    fn table_card(&self, seat: usize) -> TableCard {
+        match (self.card, self.face_down) {
+            (Some(card), false) => card.table_card(),
+            (Some(card), true) => TableCard {
+                id: card.id,
+                label: format!("Green 5 (your {} face down)", card.table_card().label),
+                suit: "green".to_string(),
+            },
+            // An id no real card has, so clients can still tell cards apart
+            (None, _) => TableCard {
+                id: 1000 + seat as i32,
+                label: "Green 5 (face down)".to_string(),
+                suit: "green".to_string(),
+            },
+        }
+    }
+}
+
+fn table_trick(trick: &[Option<TrickCard>; PLAYER_COUNT]) -> Vec<Option<TableCard>> {
+    trick
+        .iter()
+        .enumerate()
+        .map(|(seat, c)| c.map(|c| c.table_card(seat)))
+        .collect()
+}
+
+impl RoomGame for CincosVerdesGame {
+    const ID: &'static str = "cincosverdes";
+    const NAME: &'static str = "Cincos Verdes";
+    const PLAYER_COUNTS: &'static [usize] = &[4];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        // Without animations, humans play face up or face down in one move
+        // instead of picking a card and then how to play it
+        let mut game = CincosVerdesGame {
+            scores: [STARTING_POINTS; PLAYER_COUNT],
+            num_players: PLAYER_COUNT,
+            no_changes: true,
+            human_players,
+            ..Default::default()
+        };
+        game.dealer = thread_rng().gen_range(0..PLAYER_COUNT);
+        game.deal(true);
+        game.changes = vec![];
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        PLAYER_COUNT
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            current_is_human: self.human_players.contains(&self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .map(|&action| match action {
+                UNDO => TableMove::new(action, "Undo"),
+                GREEN_FIVE_OPTION => TableMove::new(action, "Play it face down as a green 5"),
+                _ if action >= FACE_DOWN_OFFSET => {
+                    let mut m = TableMove::card(action - FACE_DOWN_OFFSET, &hand);
+                    m.action = action;
+                    m.label = format!("{} face down as a green 5", m.label);
+                    m
+                }
+                _ => TableMove::card(action, &hand),
+            })
+            .collect();
+        let sums: Vec<String> = (0..PLAYER_COUNT)
+            .map(|p| format!("player {} {}", p + 1, self.trick_sums[p]))
+            .collect();
+        let mut details = vec![
+            match self.state {
+                State::Play => "Play a card, face up or (when allowed) face down as a green 5",
+                State::SelectPlayStyle => "Play the card face up or as a green 5",
+                State::GameOver => "Game over",
+            }
+            .to_string(),
+            format!("Hand {} of {}", self.round, ROUNDS),
+            "Purple is trump".to_string(),
+            format!("Winning cards taken: {}", sums.join(", ")),
+            "Closest to 25 without going over scores most; exactly 25 earns a bonus".to_string(),
+        ];
+        if self.green_five_played {
+            details.push("A green 5 was already played this trick".to_string());
+        }
+        Table {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            winners: self.winners(),
+            prompt: details.join(". "),
+            hand,
+            trick: table_trick(&view.current_trick),
+            last_trick: view.last_trick.map(|(cards, winner)| LastTrick {
+                cards: table_trick(&cards),
+                winner,
+            }),
+            scores: self.scores.to_vec(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(action);
+        // The mobile app's animations aren't used by rooms
+        self.changes = vec![];
+        Ok(())
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        let mut game = self.clone();
+        game.no_changes = true;
+        let mut ismcts = IsmctsHandler::new(game);
+        ismcts.run_iterations(threads, (iterations / threads).max(1));
+        ismcts.best_move().expect("should have a move to make")
     }
 }
 
@@ -1797,5 +2068,32 @@ mod tests {
             game.face_down_cards[0][0].id, 99,
             "Observer's face-down card should be preserved"
         );
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn room_view_hides_other_players_face_down_cards() {
+        let mut game = <CincosVerdesGame as RoomGame>::new_room(4, vec![0, 1, 2, 3]);
+        let player = game.current_player;
+        // Leading, any card may be played face down
+        let action = game
+            .get_moves()
+            .into_iter()
+            .find(|&m| m >= FACE_DOWN_OFFSET)
+            .unwrap();
+        game.try_room_move(player, action).unwrap();
+        let card = game.current_trick[player].unwrap();
+        let own = game.view_for(player).current_trick[player].unwrap();
+        assert_eq!(own.card, Some(card));
+        let other = (player + 1) % 4;
+        let seen = game.view_for(other).current_trick[player].unwrap();
+        assert!(seen.face_down && seen.card.is_none());
+        let table = game.table(other);
+        let label = &table.trick[player].as_ref().unwrap().label;
+        assert_eq!(label, "Green 5 (face down)");
     }
 }

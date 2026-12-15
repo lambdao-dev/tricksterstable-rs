@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 use enum_iterator::{all, Sequence};
@@ -273,6 +274,15 @@ pub struct PalaGame {
     // When cards are smeared or mixed a new card object is spawned
     // to track animations
     pub next_id: i32,
+    // Seats played by humans in a multiplayer room
+    #[serde(default)]
+    pub human_players: Vec<usize>,
+    // Tricks completed this game
+    #[serde(default)]
+    pub trick_count: usize,
+    // The last completed trick (smeared and mixed cards as combined) and who won it
+    #[serde(default)]
+    pub last_trick: Option<([Option<Card>; PLAYER_COUNT], usize)>,
 }
 
 impl PalaGame {
@@ -450,7 +460,7 @@ impl PalaGame {
             .filter(|&(_i, bid)| bid.is_none())
             .map(|(i, _bid)| BID_OFFSET + i as i32)
             .collect();
-        if self.human_player == Some(self.current_player) {
+        if self.is_human(self.current_player) {
             bid_locations.push(UNDO);
         }
         bid_locations
@@ -469,7 +479,7 @@ impl PalaGame {
             {
                 plays.push(SKIP_MIX);
             }
-            if self.human_player == Some(self.current_player) {
+            if self.is_human(self.current_player) {
                 plays.push(UNDO);
             }
             return plays;
@@ -576,7 +586,7 @@ impl PalaGame {
 
     fn get_locations_to_play(&self) -> Vec<i32> {
         let mut locations = vec![PLAY_OFFSET + self.current_player as i32];
-        if self.human_player == Some(self.current_player) {
+        if self.is_human(self.current_player) {
             locations.push(UNDO);
         }
         if self.lead_player == self.current_player {
@@ -587,6 +597,11 @@ impl PalaGame {
             locations.insert(0, PLAY_OFFSET + self.trick_winning_player as i32);
         }
         locations
+    }
+
+    // Humans may undo the first part of a move made in several steps
+    pub fn is_human(&self, player: usize) -> bool {
+        self.human_player == Some(player) || self.human_players.contains(&player)
     }
 
     pub fn get_lead_suit(&self) -> Option<Suit> {
@@ -844,6 +859,8 @@ impl PalaGame {
     }
 
     fn end_of_trick(&mut self) {
+        self.trick_count += 1;
+        self.last_trick = Some((self.current_trick, self.trick_winning_player));
         // Show the winning card after the play animation of the last card finishes
         let index = self.new_change();
         self.add_change(
@@ -1383,6 +1400,292 @@ impl PalaGame {
                 },
             );
         }
+    }
+}
+
+// State as seen by one player in a multiplayer room
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: State,
+    pub current_player: usize,
+    pub lead_player: usize,
+    pub dealer: usize,
+    pub scores: [i32; PLAYER_COUNT],
+    pub winner: Option<usize>,
+    // Only this player's hand is visible
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; PLAYER_COUNT],
+    // The suit bid on each bid space (cancel, +1, +1, +face)
+    pub bids: [Option<Suit>; PLAYER_COUNT],
+    pub bid_spaces: [BidSpace; PLAYER_COUNT],
+    // The card each seat shows in the trick: smeared and mixed cards as combined
+    pub current_trick: [Option<Card>; PLAYER_COUNT],
+    // The cards actually played to the trick so far
+    pub actual_trick_cards: Vec<Card>,
+    pub trick_winning_player: usize,
+    pub lead_suit: Option<Suit>,
+    pub last_trick: Option<([Option<Card>; PLAYER_COUNT], usize)>,
+    // The cards this player has won this hand (others' are face down)
+    pub cards_won: Vec<Card>,
+    pub cards_won_counts: [usize; PLAYER_COUNT],
+    // The card this player picked for a move in several steps
+    pub selected_card: Option<Card>,
+    pub voids: [Vec<Suit>; PLAYER_COUNT],
+    pub trick_count: usize,
+    // Empty unless this player can move now
+    pub legal_moves: Vec<i32>,
+}
+
+impl PalaGame {
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by(human_card_sorter);
+        let mine = self.winner.is_none() && player == self.current_player;
+        PlayerView {
+            player,
+            state: self.state.clone(),
+            current_player: self.current_player,
+            lead_player: self.lead_player,
+            dealer: self.dealer,
+            scores: self.scores,
+            winner: self.winner,
+            hand,
+            hand_sizes: [0, 1, 2, 3].map(|p| self.hands[p].len()),
+            bids: self.bids,
+            bid_spaces: BID_CARDS,
+            current_trick: self.current_trick,
+            actual_trick_cards: self.actual_trick_cards.clone(),
+            trick_winning_player: self.trick_winning_player,
+            lead_suit: self.get_lead_suit(),
+            last_trick: self.last_trick,
+            cards_won: self.cards_won[player].clone(),
+            cards_won_counts: [0, 1, 2, 3].map(|p| self.cards_won[p].len()),
+            selected_card: if mine { self.selected_card } else { None },
+            voids: self.voids.clone(),
+            trick_count: self.trick_count,
+            legal_moves: if mine { self.get_moves() } else { vec![] },
+        }
+    }
+
+    // Every seat with the lowest score once the game is over (ties share the win)
+    fn winners(&self) -> Vec<usize> {
+        if self.winner.is_none() {
+            return vec![];
+        }
+        let best = *self.scores.iter().min().unwrap();
+        (0..PLAYER_COUNT)
+            .filter(|&p| self.scores[p] == best)
+            .collect()
+    }
+}
+
+impl BidSpace {
+    fn label(&self) -> &'static str {
+        match self {
+            BidSpace::Cancel => "cancel",
+            BidSpace::PlusOne => "+1",
+            BidSpace::PlusFace => "+face value",
+            BidSpace::Missing => "not bid (0)",
+        }
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let suit = format!("{:?}", self.suit);
+        TableCard {
+            id: self.id,
+            label: format!("{} {}", suit, self.value),
+            suit: suit.to_lowercase(),
+        }
+    }
+}
+
+impl RoomGame for PalaGame {
+    const ID: &'static str = "pala";
+    const NAME: &'static str = "Pala";
+    const PLAYER_COUNTS: &'static [usize] = &[4];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        let mut game = Self {
+            no_changes: true,
+            human_players,
+            ..Default::default()
+        };
+        game.dealer = rand::thread_rng().gen_range(0..PLAYER_COUNT);
+        game.deal();
+        game.changes = vec![];
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        PLAYER_COUNT
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            current_is_human: self.is_human(self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let label_of = |card: Option<Card>| -> String {
+            card.map(|c| c.table_card().label).unwrap_or_default()
+        };
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .map(|&action| match action {
+                PASS_BID => TableMove::new(action, "Don't bid"),
+                UNDO => TableMove::new(action, "Undo"),
+                SKIP_MIX => TableMove::new(action, "Don't mix"),
+                CHOOSE_TO_WIN => TableMove::new(action, "Tie: take the lead (win the trick)"),
+                CHOOSE_TO_LOSE => TableMove::new(action, "Tie: stay behind (lose the trick)"),
+                _ if self.state == State::BidSelectBidLocation => {
+                    let space = (action - BID_OFFSET) as usize;
+                    TableMove::new(
+                        action,
+                        format!(
+                            "Bid {} on the {} space",
+                            label_of(self.selected_card),
+                            BID_CARDS[space].label()
+                        ),
+                    )
+                }
+                _ if self.state == State::SelectLocationToPlay => {
+                    let seat = (action - PLAY_OFFSET) as usize;
+                    let selected = label_of(self.selected_card);
+                    if seat != self.current_player {
+                        TableMove::new(
+                            action,
+                            format!(
+                                "Smear {} onto player {}'s {}",
+                                selected,
+                                seat + 1,
+                                label_of(self.current_trick[seat])
+                            ),
+                        )
+                    } else if let Some(own) = self.current_trick[seat] {
+                        TableMove::new(
+                            action,
+                            format!("Mix {} into your {}", selected, own.table_card().label),
+                        )
+                    } else {
+                        TableMove::new(action, format!("Play {}", selected))
+                    }
+                }
+                _ if self.state == State::BidSelectBidCard => {
+                    let mut m = TableMove::card(action, &hand);
+                    m.label = format!("Bid with {}", m.label);
+                    m
+                }
+                _ => TableMove::card(action, &hand),
+            })
+            .collect();
+        let action = match self.state {
+            State::BidSelectBidCard => {
+                "Bid: pick a card whose suit isn't bid yet, or don't bid".to_string()
+            }
+            State::BidSelectBidLocation => format!(
+                "Pick a bid space for {}",
+                label_of(view.selected_card).to_lowercase()
+            ),
+            State::SelectCardToPlay if self.current_trick[self.current_player].is_some() => {
+                "Mix another card into yours, or don't".to_string()
+            }
+            State::SelectCardToPlay => "Pick a card to play".to_string(),
+            State::SelectLocationToPlay => format!(
+                "Play {} to your spot, or smear it onto the winning card",
+                label_of(view.selected_card).to_lowercase()
+            ),
+            State::SelectWinningOrLosing => format!(
+                "Player {} tied the winning card and picks whether they win",
+                self.current_player + 1
+            ),
+        };
+        let bids: Vec<String> = (0..PLAYER_COUNT)
+            .map(|i| {
+                format!(
+                    "{} {}",
+                    BID_CARDS[i].label(),
+                    self.bids[i]
+                        .map(|s| format!("{:?}", s))
+                        .unwrap_or_else(|| "-".to_string())
+                )
+            })
+            .collect();
+        let mut details = vec![
+            action,
+            format!("Bids: {}", bids.join(", ")),
+            "Low score wins; the game ends when someone reaches 45".to_string(),
+        ];
+        if self.state != State::BidSelectBidCard && self.state != State::BidSelectBidLocation {
+            details.push(format!(
+                "Player {} is winning the trick",
+                self.trick_winning_player + 1
+            ));
+        }
+        details.push(format!("Cards you won: {}", view.cards_won.len()));
+        Table {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            winners: self.winners(),
+            prompt: details.join(". "),
+            hand,
+            trick: self
+                .current_trick
+                .iter()
+                .map(|c| c.map(|c| c.table_card()))
+                .collect(),
+            last_trick: self.last_trick.map(|(cards, winner)| LastTrick {
+                cards: cards.iter().map(|c| c.map(|c| c.table_card())).collect(),
+                winner,
+            }),
+            scores: self.scores.to_vec(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(action);
+        // The mobile app's animations aren't used by rooms
+        self.changes = vec![];
+        Ok(())
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        let mut game = self.clone();
+        game.no_changes = true;
+        // Simulated players never undo
+        game.human_players = vec![];
+        game.human_player = None;
+        // Evaluate a single hand, as get_mcts_move does
+        game.scores = [0; PLAYER_COUNT];
+        let mut ismcts = IsmctsHandler::new(game);
+        ismcts.run_iterations(threads, (iterations / threads).max(1));
+        ismcts.best_move().expect("should have a move to make")
     }
 }
 

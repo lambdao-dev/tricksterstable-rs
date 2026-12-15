@@ -8,9 +8,12 @@ Meld power is determined by a dynamic hierarchy that changes during play.
 */
 
 use enum_iterator::Sequence;
+use ismcts::IsmctsHandler;
 use rand::prelude::SliceRandom;
 use rand::{thread_rng, Rng};
 use serde::{Deserialize, Serialize};
+
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 
 const PLAYER_COUNT: usize = 3;
 const CARDS_PER_PLAYER: usize = 15;
@@ -173,6 +176,18 @@ pub struct SMMGame {
     // ISMCTS result evaluation mode
     #[serde(default)]
     pub result_mode: ResultMode,
+    // Played in a multiplayer room: human_players are always offered the lucky coin, not seat 0
+    #[serde(default)]
+    pub room: bool,
+    // Seats played by humans in a multiplayer room
+    #[serde(default)]
+    pub human_players: Vec<usize>,
+    // Melds won this game (they end like tricks)
+    #[serde(default)]
+    pub trick_count: usize,
+    // The last meld won and who won it
+    #[serde(default)]
+    pub last_meld: Option<(Vec<Card>, usize)>,
 }
 
 impl SMMGame {
@@ -323,6 +338,14 @@ impl SMMGame {
         (suit_cards.len() - pos).min(3)
     }
 
+    pub fn is_human(&self, player: usize) -> bool {
+        if self.room {
+            self.human_players.contains(&player)
+        } else {
+            player == 0
+        }
+    }
+
     pub fn get_moves(&self) -> Vec<i32> {
         if self.state == State::GameOver {
             return vec![];
@@ -339,7 +362,7 @@ impl SMMGame {
         // Always offer to the human; only offer to AI when the
         // hierarchy reversal materially improves the hand.
         if self.has_lucky_coin[self.current_player]
-            && (self.current_player == 0 || self.should_offer_coin())
+            && (self.is_human(self.current_player) || self.should_offer_coin())
         {
             moves.push(USE_LUCKY_COIN);
         }
@@ -628,6 +651,8 @@ impl SMMGame {
     fn meld_wins(&mut self) {
         let leader = self.meld_leader.unwrap();
         let winning_suit = self.current_meld_suit.unwrap();
+        self.trick_count += 1;
+        self.last_meld = Some((self.current_meld.clone(), leader));
 
         // Show who won with a pause
         let player_name = match leader {
@@ -982,6 +1007,253 @@ impl SMMGame {
                 },
             );
         }
+    }
+}
+
+// State as seen by one player in a multiplayer room
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: State,
+    pub current_player: usize,
+    pub round: i32,
+    pub scores: [i32; PLAYER_COUNT],
+    pub winner: Option<usize>,
+    // Only this player's hand is visible, strongest suit first
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; PLAYER_COUNT],
+    // Strongest suit first
+    pub hierarchy: Vec<Suit>,
+    pub current_meld: Vec<Card>,
+    pub current_meld_suit: Option<Suit>,
+    pub meld_leader: Option<usize>,
+    pub previous_meld: Vec<Card>,
+    pub last_meld: Option<(Vec<Card>, usize)>,
+    pub passed_this_round: [bool; PLAYER_COUNT],
+    pub has_lucky_coin: [bool; PLAYER_COUNT],
+    // Players who emptied their hand this round, first out first
+    pub shed_out_order: Vec<usize>,
+    pub trick_count: usize,
+    // Empty unless this player can move now
+    pub legal_moves: Vec<i32>,
+}
+
+impl SMMGame {
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by_key(|c| (self.suit_power(c.suit), c.id));
+        let mine = self.winner.is_none() && player == self.current_player;
+        PlayerView {
+            player,
+            state: self.state,
+            current_player: self.current_player,
+            round: self.round,
+            scores: self.scores,
+            winner: self.winner,
+            hand,
+            hand_sizes: [0, 1, 2].map(|p| self.hands[p].len()),
+            hierarchy: self.hierarchy.clone(),
+            current_meld: self.current_meld.clone(),
+            current_meld_suit: self.current_meld_suit,
+            meld_leader: self.meld_leader,
+            previous_meld: self.previous_meld.clone(),
+            last_meld: self.last_meld.clone(),
+            passed_this_round: self.passed_this_round,
+            has_lucky_coin: self.has_lucky_coin,
+            shed_out_order: self.shed_out_order.clone(),
+            trick_count: self.trick_count,
+            legal_moves: if mine { self.get_moves() } else { vec![] },
+        }
+    }
+
+    // Every seat with the top score once the game is over (ties share the win)
+    fn winners(&self) -> Vec<usize> {
+        if self.winner.is_none() {
+            return vec![];
+        }
+        let best = *self.scores.iter().max().unwrap();
+        (0..PLAYER_COUNT)
+            .filter(|&p| self.scores[p] == best)
+            .collect()
+    }
+
+    // A meld shown as one card at the seat that played it
+    fn meld_table(meld: &[Card], leader: usize) -> Vec<Option<TableCard>> {
+        (0..PLAYER_COUNT)
+            .map(|p| {
+                meld.first().filter(|_| p == leader).map(|c| TableCard {
+                    id: c.id,
+                    label: format!("{:?} ×{}", c.suit, meld.len()),
+                    suit: format!("{:?}", c.suit).to_lowercase(),
+                })
+            })
+            .collect()
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let suit = format!("{:?}", self.suit);
+        TableCard {
+            id: self.id,
+            label: suit.clone(),
+            suit: suit.to_lowercase(),
+        }
+    }
+}
+
+impl RoomGame for SMMGame {
+    const ID: &'static str = "smm";
+    const NAME: &'static str = "Slot Machine Millionaire";
+    const PLAYER_COUNTS: &'static [usize] = &[3];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        let mut game = SMMGame {
+            hierarchy: Suit::all().to_vec(),
+            has_lucky_coin: [true; PLAYER_COUNT],
+            no_changes: true,
+            room: true,
+            human_players,
+            ..Default::default()
+        };
+        game.deal(true);
+        game.changes = vec![];
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        PLAYER_COUNT
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            current_is_human: self.human_players.contains(&self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .map(|&action| match action {
+                PASS => TableMove::new(action, "Pass"),
+                USE_LUCKY_COIN => {
+                    TableMove::new(action, "Use your lucky coin (reverse the suit ranking)")
+                }
+                _ => {
+                    let suit = self.hands[self.current_player]
+                        .iter()
+                        .find(|c| c.id == action)
+                        .map(|c| c.suit)
+                        .unwrap();
+                    let count = self.cards_to_play(action);
+                    let label = if self.current_meld.is_empty() {
+                        format!("Lead {:?} ×{}", suit, count)
+                    } else if Some(suit) == self.current_meld_suit {
+                        format!("Add a {:?} to the meld", suit)
+                    } else {
+                        format!("Beat it with {:?} ×{}", suit, count)
+                    };
+                    TableMove::new(action, label)
+                }
+            })
+            .collect();
+        let ranking: Vec<String> = self.hierarchy.iter().map(|s| format!("{:?}", s)).collect();
+        let action = match (self.state, self.current_meld.is_empty()) {
+            (State::GameOver, _) => "Game over".to_string(),
+            (_, true) => format!(
+                "Player {} leads a meld of 1-3 cards",
+                self.current_player + 1
+            ),
+            (_, false) => {
+                "Beat the meld with as many cards of a stronger suit, add one of its suit, or pass"
+                    .to_string()
+            }
+        };
+        let others: Vec<String> = (0..PLAYER_COUNT)
+            .filter(|&p| p != player)
+            .map(|p| {
+                let mut status = format!("player {} {} cards", p + 1, self.hands[p].len());
+                if self.has_lucky_coin[p] {
+                    status.push_str(", has a coin");
+                }
+                status
+            })
+            .collect();
+        let mut details = vec![
+            action,
+            format!("Round {} of {}", self.round, ROUNDS),
+            format!("Suits, strongest first: {}", ranking.join(" > ")),
+            "A suit whose meld wins drops to the bottom. First out scores 3, second 2".to_string(),
+            format!("Others: {}", others.join("; ")),
+        ];
+        if let Some(leader) = self.meld_leader {
+            details.push(format!("Player {} leads the meld", leader + 1));
+        }
+        if !self.shed_out_order.is_empty() {
+            let out: Vec<String> = self
+                .shed_out_order
+                .iter()
+                .map(|p| (p + 1).to_string())
+                .collect();
+            details.push(format!("Out this round: player {}", out.join(", then ")));
+        }
+        Table {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            winners: self.winners(),
+            prompt: details.join(". "),
+            hand,
+            trick: match self.meld_leader {
+                Some(leader) => Self::meld_table(&self.current_meld, leader),
+                None => vec![None; PLAYER_COUNT],
+            },
+            last_trick: self.last_meld.as_ref().map(|(meld, winner)| LastTrick {
+                cards: Self::meld_table(meld, *winner),
+                winner: *winner,
+            }),
+            scores: self.scores.to_vec(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(action);
+        // The mobile app's animations aren't used by rooms
+        self.changes = vec![];
+        Ok(())
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        let mut game = self.clone();
+        game.no_changes = true;
+        // Simulated players are only offered the coin when it helps
+        game.room = true;
+        game.human_players = vec![];
+        let mut ismcts = IsmctsHandler::new(game);
+        ismcts.run_iterations(threads, (iterations / threads).max(1));
+        ismcts.best_move().expect("should have a move to make")
     }
 }
 

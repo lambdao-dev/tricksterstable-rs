@@ -12,20 +12,39 @@ use std::marker::PhantomData;
 
 use serde::{de::DeserializeOwned, Serialize};
 
+use crate::games::cincosverdes::CincosVerdesGame;
 use crate::games::dealers_dilemma;
 use crate::games::hearts::HeartsGame;
+use crate::games::hotdog::HotdogGame;
+use crate::games::kansascity::KansasCityGame;
 use crate::games::otter1p::OtterGame;
+use crate::games::pala::PalaGame;
+use crate::games::smm::SMMGame;
 use crate::games::so8::SixOfVIIIGame;
+use crate::games::stickem::StickEmGame;
+use crate::games::szs;
+use crate::games::threetrickypigs::ThreeTrickyPigsGame;
 use crate::games::torchlit::TorchlitGame;
+use crate::games::trickorbid::TrickOrBidGame;
 use crate::games::yokai2p::Yokai2pGame;
 
 // Every game that can be played in a room, in the order clients should list them
+// (alphabetical by name)
 pub static ROOM_GAMES: &[&dyn RoomEngine] = &[
+    &Engine::<ThreeTrickyPigsGame>(PhantomData),
+    &Engine::<CincosVerdesGame>(PhantomData),
     &Engine::<dealers_dilemma::Game>(PhantomData),
     &Engine::<HeartsGame>(PhantomData),
+    &Engine::<HotdogGame>(PhantomData),
+    &Engine::<KansasCityGame>(PhantomData),
     &Engine::<OtterGame>(PhantomData),
+    &Engine::<PalaGame>(PhantomData),
+    &Engine::<szs::Game>(PhantomData),
     &Engine::<SixOfVIIIGame>(PhantomData),
+    &Engine::<SMMGame>(PhantomData),
+    &Engine::<StickEmGame>(PhantomData),
     &Engine::<TorchlitGame>(PhantomData),
+    &Engine::<TrickOrBidGame>(PhantomData),
     &Engine::<Yokai2pGame>(PhantomData),
 ];
 
@@ -322,6 +341,62 @@ mod tests {
                         state = game.apply_move(&state, player, action).unwrap();
                         moves += 1;
                         assert!(moves < 50_000, "{}: game doesn't end", game.id());
+                    }
+                }
+            }
+        }
+    }
+
+    // Collects every JSON object in a value, nested ones included
+    fn objects(value: &serde_json::Value, found: &mut Vec<serde_json::Value>) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                found.push(value.clone());
+                fields.values().for_each(|v| objects(v, found));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| objects(v, found)),
+            _ => {}
+        }
+    }
+
+    // Right after the deal (before anyone passes cards), no player's view
+    // holds a card from another player's hand
+    #[test]
+    fn views_hide_other_players_hands() {
+        for game in ROOM_GAMES {
+            for &num_players in game.player_counts() {
+                if num_players == 1 {
+                    continue;
+                }
+                for _ in 0..5 {
+                    let state = game
+                        .new_game(num_players, (0..num_players).collect())
+                        .unwrap();
+                    let views: Vec<serde_json::Value> = (0..num_players)
+                        .map(|p| serde_json::from_str(&game.view(&state, p).unwrap()).unwrap())
+                        .collect();
+                    for (p, view) in views.iter().enumerate() {
+                        let mut seen = vec![];
+                        objects(view, &mut seen);
+                        for (q, other) in views.iter().enumerate() {
+                            if p == q {
+                                continue;
+                            }
+                            let hand = other["hand"]
+                                .as_array()
+                                .unwrap_or_else(|| panic!("{}: views need a hand", game.id()));
+                            assert!(!hand.is_empty(), "{}", game.id());
+                            for card in hand {
+                                assert!(
+                                    !seen.contains(card),
+                                    "{}: player {} sees {} from player {}'s hand",
+                                    game.id(),
+                                    p,
+                                    card,
+                                    q
+                                );
+                            }
+                        }
                     }
                 }
             }

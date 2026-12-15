@@ -12,6 +12,7 @@ use rand::prelude::SliceRandom;
 use rand::{thread_rng, Rng};
 use serde::{Deserialize, Serialize};
 
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 const PLAYER_COUNT: usize = 4;
@@ -143,6 +144,15 @@ pub struct TrickOrBidGame {
     pub tricks_won_count: [i32; PLAYER_COUNT], // Count of tricks won (not cards)
     pub voids: [Vec<Suit>; PLAYER_COUNT], // Suits each player is void in (for determination)
     pub experiment: bool,              // Set to true when testing new reward functions
+    // Seats played by humans in a multiplayer room
+    #[serde(default)]
+    pub human_players: Vec<usize>,
+    // Tricks completed this game
+    #[serde(default)]
+    pub trick_count: usize,
+    // The last completed trick and who won it (the lead player when nobody did)
+    #[serde(default)]
+    pub last_trick: Option<([Option<Card>; PLAYER_COUNT], usize)>,
 }
 
 impl TrickOrBidGame {
@@ -490,6 +500,8 @@ impl TrickOrBidGame {
         // The trick is over
         let trick_result =
             TrickOrBidGame::trick_winner(self.lead_player, self.current_hand, self.trump_suit);
+        self.trick_count += 1;
+        self.last_trick = Some((self.current_hand, trick_result.winning_player));
 
         if trick_result.no_winner {
             // No winner - add these cards to accumulated tricks (visible facedown pile)
@@ -1076,6 +1088,227 @@ impl ismcts::Game for TrickOrBidGame {
                 Some(-1.0) // Lose
             }
         }
+    }
+}
+
+// State as seen by one player in a multiplayer room
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: State,
+    pub current_player: usize,
+    pub lead_player: usize,
+    pub dealer: usize,
+    pub round: i32,
+    pub scores: [i32; PLAYER_COUNT],
+    pub winner: Option<usize>,
+    // Only this player's hand is visible
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; PLAYER_COUNT],
+    pub bid_cards: [Option<Card>; PLAYER_COUNT],
+    pub trump_suit: Option<Suit>,
+    pub current_trick: [Option<Card>; PLAYER_COUNT],
+    pub last_trick: Option<([Option<Card>; PLAYER_COUNT], usize)>,
+    pub tricks_won_count: [i32; PLAYER_COUNT],
+    // Tricks nobody won, waiting for the next trick's winner
+    pub accumulated_trick_count: usize,
+    pub voids: [Vec<Suit>; PLAYER_COUNT],
+    pub trick_count: usize,
+    // Empty unless this player can move now
+    pub legal_moves: Vec<i32>,
+}
+
+impl TrickOrBidGame {
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by(|a, b| a.suit.cmp(&b.suit).then(b.value.cmp(&a.value)));
+        let mine = self.winner.is_none() && player == self.current_player;
+        PlayerView {
+            player,
+            state: self.state,
+            current_player: self.current_player,
+            lead_player: self.lead_player,
+            dealer: self.dealer,
+            round: self.round,
+            scores: self.scores,
+            winner: self.winner,
+            hand,
+            hand_sizes: [0, 1, 2, 3].map(|p| self.hands[p].len()),
+            bid_cards: self.bid_cards,
+            trump_suit: self.trump_suit,
+            current_trick: self.current_hand,
+            last_trick: self.last_trick,
+            tricks_won_count: self.tricks_won_count,
+            accumulated_trick_count: self.accumulated_tricks.len() / PLAYER_COUNT,
+            voids: self.voids.clone(),
+            trick_count: self.trick_count,
+            legal_moves: if mine { self.get_moves() } else { vec![] },
+        }
+    }
+
+    // Every seat with the top score once the game is over (ties share the win)
+    fn winners(&self) -> Vec<usize> {
+        if self.winner.is_none() {
+            return vec![];
+        }
+        let best = *self.scores.iter().max().unwrap();
+        (0..PLAYER_COUNT)
+            .filter(|&p| self.scores[p] == best)
+            .collect()
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let suit = format!("{:?}", self.suit);
+        TableCard {
+            id: self.id,
+            label: format!("{} {}", suit, self.value),
+            suit: suit.to_lowercase(),
+        }
+    }
+}
+
+impl RoomGame for TrickOrBidGame {
+    const ID: &'static str = "trickorbid";
+    const NAME: &'static str = "Trick or Bid";
+    const PLAYER_COUNTS: &'static [usize] = &[4];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        let mut game = TrickOrBidGame {
+            no_changes: true,
+            human_players,
+            ..Default::default()
+        };
+        game.dealer = thread_rng().gen_range(0..PLAYER_COUNT);
+        game.deal(true);
+        game.changes = vec![];
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        PLAYER_COUNT
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            current_is_human: self.human_players.contains(&self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let trick: Vec<TableCard> = self
+            .current_hand
+            .iter()
+            .flatten()
+            .map(|c| c.table_card())
+            .collect();
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .map(|&action| match self.state {
+                _ if action == PASS => TableMove::new(action, "Take the trick"),
+                State::SelectBidOrPass => {
+                    let mut m = TableMove::card(action, &trick);
+                    m.label = format!("Bid {} (discard the rest of the trick)", m.label);
+                    m
+                }
+                _ => TableMove::card(action, &hand),
+            })
+            .collect();
+        let action = match self.state {
+            State::Play => "Play a card".to_string(),
+            State::SelectBidOrPass => format!(
+                "Player {} won the trick: take it, or keep another player's card from it as a bid",
+                self.current_player + 1
+            ),
+            State::GameOver => "Game over".to_string(),
+        };
+        let bids: Vec<String> = (0..PLAYER_COUNT)
+            .map(|p| {
+                format!(
+                    "player {} {} ({} tricks)",
+                    p + 1,
+                    self.bid_cards[p]
+                        .map(|c| c.table_card().label)
+                        .unwrap_or_else(|| "no bid".to_string()),
+                    self.tricks_won_count[p]
+                )
+            })
+            .collect();
+        let mut details = vec![
+            action,
+            format!("Hand {} of {}", self.round, PLAYER_COUNT),
+            format!(
+                "Trump: {}",
+                self.trump_suit
+                    .map(|s| format!("{:?}", s))
+                    .unwrap_or_else(|| "none yet (set by the first bid)".to_string())
+            ),
+            format!("Bids: {}", bids.join("; ")),
+            "Tied cards can't win; making your bid exactly scores 3, off by one 1, no bid -1"
+                .to_string(),
+        ];
+        if view.accumulated_trick_count > 0 {
+            details.push(format!(
+                "Unwon tricks waiting: {}",
+                view.accumulated_trick_count
+            ));
+        }
+        Table {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            winners: self.winners(),
+            prompt: details.join(". "),
+            hand,
+            trick: self
+                .current_hand
+                .iter()
+                .map(|c| c.map(|c| c.table_card()))
+                .collect(),
+            last_trick: self.last_trick.map(|(cards, winner)| LastTrick {
+                cards: cards.iter().map(|c| c.map(|c| c.table_card())).collect(),
+                winner,
+            }),
+            scores: self.scores.to_vec(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(action);
+        // The mobile app's animations aren't used by rooms
+        self.changes = vec![];
+        Ok(())
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        let mut game = self.clone();
+        game.no_changes = true;
+        let mut ismcts = IsmctsHandler::new(game);
+        ismcts.run_iterations(threads, (iterations / threads).max(1));
+        ismcts.best_move().expect("should have a move to make")
     }
 }
 
