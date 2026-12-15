@@ -17,6 +17,7 @@ use rand::thread_rng;
 use rand::{seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
 
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 const KING: i32 = 13;
@@ -217,6 +218,15 @@ pub struct SixOfVIIIGame {
     pub current_trump: Suit,
     // Which team has the King card this hand - used for tiebreakers
     pub team_with_king: Option<usize>,
+    // Seats played by humans in a multiplayer room (they may take back cards selected to pass)
+    #[serde(default)]
+    pub human_players: Vec<usize>,
+    // Tricks completed this game
+    #[serde(default)]
+    pub trick_count: usize,
+    // The last completed trick and who won it (or would have, when annulled)
+    #[serde(default)]
+    pub last_trick: Option<([Option<Card>; 4], usize)>,
 }
 
 impl SixOfVIIIGame {
@@ -398,7 +408,7 @@ impl SixOfVIIIGame {
     pub fn get_moves(self: &SixOfVIIIGame) -> Vec<i32> {
         match self.state {
             State::PassCard => {
-                if self.human_player == Some(self.current_player) {
+                if self.is_human(self.current_player) {
                     let mut moves = self.current_player_card_ids();
                     moves.extend(self.passed_cards[self.current_player].iter().map(|c| c.id));
                     moves
@@ -411,6 +421,10 @@ impl SixOfVIIIGame {
                 vec![PASS, ANNUL_TRICK]
             }
         }
+    }
+
+    pub fn is_human(&self, player: usize) -> bool {
+        self.human_player == Some(player) || self.human_players.contains(&player)
     }
 
     pub fn current_player_card_ids(&self) -> Vec<i32> {
@@ -705,6 +719,8 @@ impl SixOfVIIIGame {
         if !trick_annulled {
             self.cards_taken[trick_winner % 2].extend(self.current_trick.iter().flatten().cloned());
         }
+        self.trick_count += 1;
+        self.last_trick = Some((self.current_trick, trick_winner));
 
         // Animate tricks to winning team or offscrean if annulled
         let change_index = self.new_change();
@@ -1130,6 +1146,239 @@ pub fn get_mcts_move(game: &SixOfVIIIGame, iterations: i32, _debug: bool) -> i32
         (iterations as f64 / parallel_threads as f64) as usize,
     );
     ismcts.best_move().expect("should have a move to make")
+}
+
+// State as seen by one player in a multiplayer room
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: State,
+    pub current_player: usize,
+    pub lead_player: usize,
+    pub dealer: usize,
+    pub round: usize,
+    // Per team: seats 0 and 2 are team 0, seats 1 and 3 team 1
+    pub scores: [i32; 2],
+    pub winner: Option<usize>,
+    // Only this player's hand is visible
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; 4],
+    // Cards this player selected to pass to their partner
+    pub passed_cards: Vec<Card>,
+    // Cards this player received from their partner (once everyone has passed)
+    pub received_cards: Vec<Card>,
+    pub current_trick: [Option<Card>; 4],
+    pub last_trick: Option<([Option<Card>; 4], usize)>,
+    pub lead_suit: Option<Suit>,
+    pub current_trump: Suit,
+    // Cards each team has taken this hand
+    pub cards_taken: [Vec<Card>; 2],
+    pub church_of_england_played: bool,
+    pub voids: [Vec<Suit>; 4],
+    pub trick_count: usize,
+    // Empty unless this player can move now
+    pub legal_moves: Vec<i32>,
+}
+
+impl SixOfVIIIGame {
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by(human_card_sorter);
+        let partner = (player + 2) % 4;
+        PlayerView {
+            player,
+            state: self.state.clone(),
+            current_player: self.current_player,
+            lead_player: self.lead_player,
+            dealer: self.dealer,
+            round: self.round,
+            scores: self.scores,
+            winner: self.winner,
+            hand,
+            hand_sizes: [0, 1, 2, 3].map(|p| self.hands[p].len()),
+            passed_cards: self.passed_cards[player].clone(),
+            received_cards: if self.state == State::PassCard {
+                vec![]
+            } else {
+                self.passed_cards[partner].clone()
+            },
+            current_trick: self.current_trick,
+            last_trick: self.last_trick,
+            lead_suit: self.get_lead_suit(),
+            current_trump: self.current_trump,
+            cards_taken: self.cards_taken.clone(),
+            church_of_england_played: self.church_of_england_played,
+            voids: self.voids.clone(),
+            trick_count: self.trick_count,
+            legal_moves: if self.winner.is_none() && player == self.current_player {
+                self.get_moves()
+            } else {
+                vec![]
+            },
+        }
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let value = if self.value == KING {
+            "K".to_string()
+        } else {
+            self.value.to_string()
+        };
+        TableCard {
+            id: self.id,
+            label: format!(
+                "{}{}{}",
+                value,
+                self.suit.text_display(),
+                "◆".repeat(self.points as usize)
+            ),
+            suit: format!("{:?}", self.suit).to_lowercase(),
+        }
+    }
+}
+
+impl RoomGame for SixOfVIIIGame {
+    const ID: &'static str = "so8";
+    const NAME: &'static str = "Six of VIII";
+    const PLAYER_COUNTS: &'static [usize] = &[4];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        let mut game = Self {
+            no_changes: true,
+            human_players,
+            ..Default::default()
+        };
+        game.dealer = rand::thread_rng().gen_range(0..4);
+        game.deal();
+        game.changes = vec![];
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        4
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            current_is_human: self.is_human(self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let passed: Vec<TableCard> = view.passed_cards.iter().map(|c| c.table_card()).collect();
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .map(|&action| match action {
+                PASS => TableMove::new(action, "Let the trick stand"),
+                ANNUL_TRICK => TableMove::new(action, "Annul the trick (Church of England)"),
+                _ if passed.iter().any(|c| c.id == action) => {
+                    let mut m = TableMove::card(action, &passed);
+                    m.label = format!("Take back {}", m.label);
+                    m
+                }
+                _ => TableMove::card(action, &hand),
+            })
+            .collect();
+        let trump = Card {
+            suit: self.current_trump,
+            ..Default::default()
+        }
+        .table_card()
+        .suit;
+        let team = player % 2;
+        let action = match self.state {
+            State::PassCard => {
+                let selected: Vec<String> = passed.iter().map(|c| c.label.clone()).collect();
+                format!(
+                    "Pass 2 cards to your partner (selected: {})",
+                    if selected.is_empty() {
+                        "none".to_string()
+                    } else {
+                        selected.join(" ")
+                    }
+                )
+            }
+            State::Play => "Play a card".to_string(),
+            State::OptionallyPlayChurchOfEngland => format!(
+                "Team of player {} may annul this trick with the Church of England",
+                self.current_player + 1
+            ),
+        };
+        let taken = |t: usize| -> usize { self.cards_taken[t].len() / 4 };
+        Table {
+            current_player: self.current_player,
+            game_over: self.winner.is_some(),
+            winners: match self.winner {
+                Some(t) => vec![t, t + 2],
+                None => vec![],
+            },
+            prompt: format!(
+                "{}. Trump: {}. Hand {} of 4. Tricks taken: your team {}, opponents {}. Your partner is player {}",
+                action,
+                trump,
+                self.round,
+                taken(team),
+                taken(1 - team),
+                (player + 2) % 4 + 1
+            ),
+            hand,
+            trick: self
+                .current_trick
+                .iter()
+                .map(|c| c.map(|c| c.table_card()))
+                .collect(),
+            last_trick: self.last_trick.map(|(cards, winner)| LastTrick {
+                cards: cards.iter().map(|c| c.map(|c| c.table_card())).collect(),
+                winner,
+            }),
+            scores: (0..4).map(|p| self.scores[p % 2]).collect(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(action);
+        self.changes = vec![];
+        Ok(())
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        let mut game = self.clone();
+        game.no_changes = true;
+        // Simulated humans don't take back passed cards
+        game.human_players = vec![];
+        game.human_player = None;
+        // Evaluate a single hand, as get_mcts_move does
+        game.scores = [0; 2];
+        game.round = 4;
+        let mut ismcts = IsmctsHandler::new(game);
+        ismcts.run_iterations(threads, (iterations / threads).max(1));
+        ismcts.best_move().expect("should have a move to make")
+    }
 }
 
 fn human_card_sorter(a: &Card, b: &Card) -> Ordering {

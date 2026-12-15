@@ -20,7 +20,7 @@ use ismcts::IsmctsHandler;
 use rand::{seq::SliceRandom, thread_rng, Rng};
 use serde::{Deserialize, Serialize};
 
-use crate::room::{RoomGame, RoomStatus, Table, TableCard, TableMove};
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 // Used by human players to confirm or undo the cards they selected to pass
@@ -638,7 +638,7 @@ impl RoomGame for HeartsGame {
     fn room_status(&self) -> RoomStatus {
         RoomStatus {
             current_player: self.current_player,
-            winner: self.winner,
+            game_over: self.winner.is_some(),
             current_is_human: self.is_human(self.current_player),
             trick_count: self.trick_count,
         }
@@ -686,7 +686,8 @@ impl RoomGame for HeartsGame {
         };
         Table {
             current_player: self.current_player,
-            winner: self.winner,
+            game_over: self.winner.is_some(),
+            winners: self.winner.into_iter().collect(),
             prompt,
             hand,
             trick: self
@@ -694,6 +695,14 @@ impl RoomGame for HeartsGame {
                 .iter()
                 .map(|c| c.map(|c| c.table_card()))
                 .collect(),
+            last_trick: self.last_trick_winner.map(|winner| LastTrick {
+                cards: self
+                    .last_trick
+                    .iter()
+                    .map(|c| c.map(|c| c.table_card()))
+                    .collect(),
+                winner,
+            }),
             scores: self.scores.clone(),
             legal_moves,
         }

@@ -12,13 +12,21 @@ use std::marker::PhantomData;
 
 use serde::{de::DeserializeOwned, Serialize};
 
+use crate::games::dealers_dilemma;
 use crate::games::hearts::HeartsGame;
+use crate::games::otter1p::OtterGame;
+use crate::games::so8::SixOfVIIIGame;
 use crate::games::torchlit::TorchlitGame;
+use crate::games::yokai2p::Yokai2pGame;
 
 // Every game that can be played in a room, in the order clients should list them
 pub static ROOM_GAMES: &[&dyn RoomEngine] = &[
+    &Engine::<dealers_dilemma::Game>(PhantomData),
     &Engine::<HeartsGame>(PhantomData),
+    &Engine::<OtterGame>(PhantomData),
+    &Engine::<SixOfVIIIGame>(PhantomData),
     &Engine::<TorchlitGame>(PhantomData),
+    &Engine::<Yokai2pGame>(PhantomData),
 ];
 
 pub fn room_game(id: &str) -> Option<&'static dyn RoomEngine> {
@@ -29,7 +37,7 @@ pub fn room_game(id: &str) -> Option<&'static dyn RoomEngine> {
 #[serde(rename_all = "camelCase")]
 pub struct RoomStatus {
     pub current_player: usize,
-    pub winner: Option<usize>,
+    pub game_over: bool,
     pub current_is_human: bool,
     // Tricks completed so far this game, so clients can pause after each one
     pub trick_count: usize,
@@ -41,12 +49,17 @@ pub struct RoomStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Table {
     pub current_player: usize,
-    pub winner: Option<usize>,
+    pub game_over: bool,
+    // Seats that won (several for a team, none when a solo game is lost)
+    pub winners: Vec<usize>,
     // What the player should do now, or what is going on
     pub prompt: String,
     pub hand: Vec<TableCard>,
     // The card each seat has played to the current trick
     pub trick: Vec<Option<TableCard>>,
+    // The last completed trick, so players can see how it ended
+    pub last_trick: Option<LastTrick>,
+    // One score per seat (partners show their team's score)
     pub scores: Vec<i32>,
     // Empty unless this player can move now
     pub legal_moves: Vec<TableMove>,
@@ -63,12 +76,27 @@ pub struct TableCard {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LastTrick {
+    // By seat
+    pub cards: Vec<Option<TableCard>>,
+    pub winner: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TableMove {
     pub action: i32,
     pub label: String,
 }
 
 impl TableMove {
+    pub fn new(action: i32, label: impl Into<String>) -> Self {
+        TableMove {
+            action,
+            label: label.into(),
+        }
+    }
+
     // Labels a move that plays (or picks) one of the given cards
     pub fn card(action: i32, cards: &[TableCard]) -> Self {
         let label = cards
@@ -85,7 +113,7 @@ pub trait RoomGame: Serialize + DeserializeOwned + 'static {
     // Stable identifier used by clients (e.g. in URLs and saved rooms)
     const ID: &'static str;
     const NAME: &'static str;
-    // Supported player counts, smallest first
+    // Supported player counts, smallest first. A single seat is always human.
     const PLAYER_COUNTS: &'static [usize];
 
     type View: Serialize;
@@ -188,7 +216,7 @@ impl<G: RoomGame> RoomEngine for Engine<G> {
 
     fn ai_move(&self, state: &str, iterations: usize, threads: usize) -> Result<i32, String> {
         let game = Self::load(state)?;
-        if game.room_status().winner.is_some() {
+        if game.room_status().game_over {
             return Err("game is over".to_string());
         }
         let threads = threads.clamp(1, iterations.max(1));
@@ -231,7 +259,7 @@ mod tests {
                 let mut moves = 0;
                 loop {
                     let status = game.status(&state).unwrap();
-                    if status.winner.is_some() {
+                    if status.game_over {
                         break;
                     }
                     let mut moved = false;
@@ -259,6 +287,75 @@ mod tests {
                     moves += 1;
                     assert!(moves < 20_000, "{}: game doesn't end", game.id());
                 }
+            }
+        }
+    }
+
+    // Random legal moves reach more of each game's paths than always taking the first
+    #[test]
+    fn every_game_plays_to_the_end_with_random_moves() {
+        use rand::seq::SliceRandom;
+        let mut rng = rand::thread_rng();
+        for game in ROOM_GAMES {
+            for &num_players in game.player_counts() {
+                for _ in 0..5 {
+                    let humans: Vec<usize> = (0..num_players).collect();
+                    let mut state = game.new_game(num_players, humans).unwrap();
+                    let mut moves = 0;
+                    while !game.status(&state).unwrap().game_over {
+                        let options: Vec<(usize, i32)> = (0..num_players)
+                            .flat_map(|player| {
+                                let view: serde_json::Value =
+                                    serde_json::from_str(&game.view(&state, player).unwrap())
+                                        .unwrap();
+                                view["table"]["legalMoves"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|m| (player, m["action"].as_i64().unwrap() as i32))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect();
+                        let (player, action) = *options
+                            .choose(&mut rng)
+                            .unwrap_or_else(|| panic!("{}: nobody can move", game.id()));
+                        state = game.apply_move(&state, player, action).unwrap();
+                        moves += 1;
+                        assert!(moves < 50_000, "{}: game doesn't end", game.id());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moves_out_of_turn_are_rejected() {
+        for game in ROOM_GAMES {
+            let num_players = *game.player_counts().last().unwrap();
+            if num_players == 1 {
+                continue;
+            }
+            let state = game
+                .new_game(num_players, (0..num_players).collect())
+                .unwrap();
+            let current = game.status(&state).unwrap().current_player;
+            let view: serde_json::Value =
+                serde_json::from_str(&game.view(&state, current).unwrap()).unwrap();
+            let action = view["table"]["legalMoves"][0]["action"].as_i64().unwrap() as i32;
+            let other = (current + 1) % num_players;
+            let other_view: serde_json::Value =
+                serde_json::from_str(&game.view(&state, other).unwrap()).unwrap();
+            // Hearts lets everyone pass at once; otherwise only the current player moves
+            if other_view["table"]["legalMoves"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+            {
+                assert!(
+                    game.apply_move(&state, other, action).is_err(),
+                    "{}",
+                    game.id()
+                );
             }
         }
     }

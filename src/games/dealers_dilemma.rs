@@ -14,6 +14,7 @@ use std::cmp::{min, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::mem;
 
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 /// Play offsets (each possible action has a unique ID)
@@ -366,6 +367,12 @@ pub struct Game {
     lead_player: i32,
     #[serde(default)]
     pub no_changes: bool,
+    // Tricks completed this game
+    #[serde(default)]
+    pub trick_count: usize,
+    // The last completed trick and who won it
+    #[serde(default)]
+    pub last_trick: Option<([Option<Card>; 3], usize)>,
 }
 
 impl Game {
@@ -862,6 +869,8 @@ impl Game {
                     let winning_card = new_game.current_trick[trick_winner as usize]
                         .expect("there has to be a trick_winner card");
                     new_game.tricks_taken[trick_winner as usize] += 1;
+                    new_game.trick_count += 1;
+                    new_game.last_trick = Some((new_game.current_trick, trick_winner as usize));
                     // winner of the trick leads
                     new_game.current_player = trick_winner;
                     new_game.lead_player = trick_winner;
@@ -1312,6 +1321,259 @@ impl name for Game {
     }
 }
 
+// State as seen by one player in a multiplayer room
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub player: usize,
+    pub state: State,
+    pub current_player: usize,
+    pub dealer: usize,
+    pub round: i32,
+    pub scores: [i32; 3],
+    pub scores_this_hand: [i32; 3],
+    pub winner: Option<usize>,
+    // Only this player's hand is visible
+    pub hand: Vec<Card>,
+    pub hand_sizes: [usize; 3],
+    pub bids: [Option<BidType>; 3],
+    // The hidden card of an easy bid (or of a bid being made) is only shown to its owner
+    pub bid_cards: [[Option<Card>; 2]; 3],
+    // The two face-up cards the dealer chooses from
+    pub dealer_select: Vec<Card>,
+    pub trump_suit: Option<Suit>,
+    pub lead_suit: Option<Suit>,
+    pub current_trick: [Option<Card>; 3],
+    pub last_trick: Option<([Option<Card>; 3], usize)>,
+    pub tricks_taken: [i32; 3],
+    pub voids: [Vec<Suit>; 3],
+    pub trick_count: usize,
+    // Empty unless this player can move now
+    pub legal_moves: Vec<i32>,
+}
+
+impl Game {
+    pub fn view_for(&self, player: usize) -> PlayerView {
+        let mut hand = self.hands[player].clone();
+        hand.sort_by(card_sorter);
+        let bid_cards = [0, 1, 2].map(|p| {
+            let second_visible =
+                p == player || matches!(self.bids[p], Some(bid) if bid != BidType::Easy);
+            [
+                self.bid_cards[p][0],
+                self.bid_cards[p][1].filter(|_| second_visible),
+            ]
+        });
+        PlayerView {
+            player,
+            state: self.state,
+            current_player: self.current_player as usize,
+            dealer: self.dealer as usize,
+            round: self.round,
+            scores: self.scores,
+            scores_this_hand: self.scores_this_hand,
+            winner: self.winner.map(|w| w as usize),
+            hand,
+            hand_sizes: [0, 1, 2].map(|p| self.hands[p].len()),
+            bids: self.bids,
+            bid_cards,
+            dealer_select: if self.state == State::DealerSelect {
+                self.dealer_select.clone()
+            } else {
+                vec![]
+            },
+            trump_suit: self.trump_suit,
+            lead_suit: self.lead_suit,
+            current_trick: self.current_trick,
+            last_trick: self.last_trick,
+            tricks_taken: self.tricks_taken,
+            voids: [0, 1, 2].map(|p| {
+                let mut voids: Vec<Suit> = self.voids[p].iter().copied().collect();
+                voids.sort();
+                voids
+            }),
+            trick_count: self.trick_count,
+            legal_moves: if self.winner.is_none() && player as i32 == self.current_player {
+                self.get_moves()
+            } else {
+                vec![]
+            },
+        }
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let suit = format!("{:?}", self.suit);
+        TableCard {
+            id: self.id,
+            label: format!("{} {}", suit, self.value),
+            suit: suit.to_lowercase(),
+        }
+    }
+}
+
+impl RoomGame for Game {
+    const ID: &'static str = "dealers_dilemma";
+    const NAME: &'static str = "Dealer's Dilemma";
+    const PLAYER_COUNTS: &'static [usize] = &[3];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        let mut human_player = [false; 3];
+        for p in human_players {
+            human_player[p] = true;
+        }
+        let mut game = Game {
+            dealer: 2,
+            current_player: 2,
+            human_player,
+            no_changes: true,
+            ..Default::default()
+        }
+        .deal();
+        game.changes = vec![];
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        3
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player as usize,
+            game_over: self.winner.is_some(),
+            current_is_human: self.human_player[self.current_player as usize],
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let label = |c: &Card| c.table_card().label;
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .map(|&action| match (self.state, action) {
+                (State::DealerSelect, _) => {
+                    let i = (action - DEALER_SELECT_CARD) as usize;
+                    let take = self.dealer_select[i];
+                    let lead = self.dealer_select[1 - i];
+                    TableMove::new(
+                        action,
+                        format!(
+                            "Take {} (lead {}, {:?} is trump)",
+                            label(&take),
+                            label(&lead),
+                            take.suit
+                        ),
+                    )
+                }
+                (State::TrumpSelect, TRUMP) => TableMove::new(action, "Trump"),
+                (State::TrumpSelect, _) => TableMove::new(action, "No trump"),
+                (State::BidType, _) => TableMove::new(
+                    action,
+                    offset_to_bid_type(action)
+                        .bid_display_detailed(self.bid_cards[self.current_player as usize]),
+                ),
+                (State::BidCard, _) => {
+                    let mut m = TableMove::card(action - BID_CARD_OFFSET, &hand);
+                    m.action = action;
+                    m.label = format!("Bid {}", m.label);
+                    m
+                }
+                _ => TableMove::card(action, &hand),
+            })
+            .collect();
+        let bids: Vec<String> = (0..3)
+            .map(|p| {
+                let bid = match self.bids[p] {
+                    Some(bid) => bid.bid_display(self.bid_cards[p], p == player),
+                    None => "?".to_string(),
+                };
+                format!(
+                    "player {} bid {}, took {}",
+                    p + 1,
+                    bid,
+                    self.tricks_taken[p]
+                )
+            })
+            .collect();
+        let action = match self.state {
+            State::DealerSelect => "The dealer takes one of two cards and leads the other",
+            State::TrumpSelect => "The dealer chooses trump or no trump",
+            State::BidCard => {
+                "Bid by putting 2 cards from your hand on the table (the first is shown)"
+            }
+            State::BidType => "Choose how your bid cards count",
+            State::Play => "Play a card",
+        };
+        let trump = match self.trump_suit {
+            Some(suit) => format!("{:?}", suit),
+            None if self.state == State::Play => "none".to_string(),
+            None => "not chosen yet".to_string(),
+        };
+        Table {
+            current_player: self.current_player as usize,
+            game_over: self.winner.is_some(),
+            winners: self.winner.map(|w| w as usize).into_iter().collect(),
+            prompt: format!(
+                "{}. Hand {} of 6, dealer: player {}. Trump: {}. {}",
+                action,
+                self.round,
+                self.dealer + 1,
+                trump,
+                bids.join("; ")
+            ),
+            hand,
+            trick: self
+                .current_trick
+                .iter()
+                .map(|c| c.map(|c| c.table_card()))
+                .collect(),
+            last_trick: self.last_trick.map(|(cards, winner)| LastTrick {
+                cards: cards.iter().map(|c| c.map(|c| c.table_card())).collect(),
+                winner,
+            }),
+            scores: self.scores.to_vec(),
+            legal_moves,
+        }
+    }
+
+    // Undo (-1) is not offered: the engine's undo assumes the human is seat 0
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if player as i32 != self.current_player {
+            return Err(format!("it is not player {}'s turn", player));
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        *self = self.clone().clone_and_apply_move(action);
+        self.changes = vec![];
+        Ok(())
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        let mut game = self.clone();
+        // Evaluate a single hand, as get_mcts_move does
+        game.round = 6;
+        game.no_changes = true;
+        let mut ismcts = IsmctsHandler::new(game);
+        ismcts.run_iterations(threads, (iterations / threads).max(1));
+        ismcts.best_move().expect("should have a move to make")
+    }
+}
+
 pub fn get_mcts_move(game: &Game, iterations: i32) -> i32 {
     let mut new_game = game.clone();
     new_game.round = 6;
@@ -1328,6 +1590,37 @@ pub fn get_mcts_move(game: &Game, iterations: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_view_hides_the_hidden_card_of_an_easy_bid() {
+        let mut game = <Game as RoomGame>::new_room(3, vec![0, 1, 2]);
+        // Play until someone has made an easy bid
+        let bidder = loop {
+            let player = game.current_player as usize;
+            let moves = game.get_moves();
+            let action = if game.state == State::BidType {
+                BID_TYPE_EASY
+            } else {
+                moves[0]
+            };
+            game.try_room_move(player, action).unwrap();
+            if game.bids[player] == Some(BidType::Easy) {
+                break player;
+            }
+        };
+        let hidden = game.bid_cards[bidder][1].unwrap();
+        for viewer in 0..3 {
+            let view = game.view_for(viewer);
+            let shown = view.bid_cards[bidder][1];
+            if viewer == bidder {
+                assert_eq!(shown, Some(hidden));
+            } else {
+                assert_eq!(shown, None);
+                assert!(!view.hand.contains(&hidden));
+            }
+            assert_eq!(view.bid_cards[bidder][0], game.bid_cards[bidder][0]);
+        }
+    }
 
     #[test]
     fn test_deck() {

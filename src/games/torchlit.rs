@@ -16,7 +16,7 @@ use rand::thread_rng;
 use rand::{seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
 
-use crate::room::{RoomGame, RoomStatus, Table, TableCard, TableMove};
+use crate::room::{LastTrick, RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 // Used to indicate when a player does not want to spawn more monsters
@@ -1652,7 +1652,7 @@ impl RoomGame for TorchlitGame {
     fn room_status(&self) -> RoomStatus {
         RoomStatus {
             current_player: self.current_player,
-            winner: self.winner,
+            game_over: self.winner.is_some(),
             current_is_human: self.is_human(self.current_player),
             trick_count: self.trick_count,
         }
@@ -1714,7 +1714,8 @@ impl RoomGame for TorchlitGame {
         };
         Table {
             current_player: self.current_player,
-            winner: self.winner,
+            game_over: self.winner.is_some(),
+            winners: self.winner.into_iter().collect(),
             prompt,
             hand,
             trick: self
@@ -1722,6 +1723,10 @@ impl RoomGame for TorchlitGame {
                 .iter()
                 .map(|c| c.map(|c| c.table_card()))
                 .collect(),
+            last_trick: self.last_trick.as_ref().map(|t| LastTrick {
+                cards: t.cards.iter().map(|c| c.map(|c| c.table_card())).collect(),
+                winner: t.winning_player,
+            }),
             scores: self.scores.to_vec(),
             legal_moves,
         }

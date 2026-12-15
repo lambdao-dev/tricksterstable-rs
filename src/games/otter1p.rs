@@ -12,6 +12,8 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
+use crate::room::{RoomGame, RoomStatus, Table, TableCard, TableMove};
+
 #[derive(
     Debug,
     Clone,
@@ -930,6 +932,197 @@ impl OtterGame {
         if !stack_changes.is_empty() {
             self.changes.push(stack_changes);
         }
+    }
+}
+
+// State as seen by the player in a room: everything but the order of the piles
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerView {
+    pub state: State,
+    // Each head shows its front rule; flipping it shows the back
+    pub head_cards: [HeadCard; 3],
+    // The card under each head
+    pub tummy_cards: [Card; 3],
+    pub pile_tops: [Option<Card>; 4],
+    pub pile_sizes: [usize; 4],
+    pub lucky_stones: i32,
+    pub selected_head_offset: Option<usize>,
+    pub selected_pile_offset: Option<usize>,
+    // The last pile and head played to can't be used on the next move
+    pub last_played_pile_index: Option<usize>,
+    pub last_played_head_card_index: Option<usize>,
+    pub won: Option<bool>,
+    pub legal_moves: Vec<i32>,
+}
+
+impl OtterGame {
+    pub fn view_for(&self) -> PlayerView {
+        PlayerView {
+            state: self.state,
+            head_cards: self.head_cards,
+            tummy_cards: self.tummy_cards,
+            pile_tops: [0, 1, 2, 3].map(|p| self.piles[p].last().copied()),
+            pile_sizes: [0, 1, 2, 3].map(|p| self.piles[p].len()),
+            lucky_stones: self.lucky_stones,
+            selected_head_offset: self.selected_head_offset,
+            selected_pile_offset: self.selected_pile_offset,
+            last_played_pile_index: Some(self.last_played_pile_index).filter(|i| *i < 4),
+            last_played_head_card_index: Some(self.last_played_head_card_index).filter(|i| *i < 3),
+            won: self.winner,
+            legal_moves: self.get_moves(),
+        }
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let suit = format!("{:?}", self.suit);
+        TableCard {
+            id: self.id,
+            label: format!("{} {}", suit, self.value),
+            suit: suit.to_lowercase(),
+        }
+    }
+}
+
+impl RoomGame for OtterGame {
+    const ID: &'static str = "otter";
+    const NAME: &'static str = "Otter";
+    const PLAYER_COUNTS: &'static [usize] = &[1];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, _human_players: Vec<usize>) -> Self {
+        let mut game = Self::new();
+        game.no_changes = true;
+        game.changes = vec![];
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        1
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: 0,
+            game_over: self.winner.is_some(),
+            // A solo game: the one seat is always the host
+            current_is_human: true,
+            trick_count: 0,
+        }
+    }
+
+    fn player_view(&self, _player: usize) -> PlayerView {
+        self.view_for()
+    }
+
+    fn table(&self, _player: usize) -> Table {
+        let piles: Vec<TableCard> = self
+            .piles
+            .iter()
+            .filter_map(|p| p.last())
+            .map(|c| c.table_card())
+            .collect();
+        let head = |i: usize| -> String {
+            format!(
+                "{} (flips to {})",
+                self.head_cards[i].front.name(),
+                self.head_cards[i].back.name()
+            )
+        };
+        let legal_moves = self
+            .get_moves()
+            .into_iter()
+            .map(|action| {
+                let head_offset = self.find_head_offset(action);
+                let tummy_offset = self.tummy_cards.iter().position(|c| c.id == action);
+                match (self.state, head_offset, tummy_offset) {
+                    (_, _, _) if action == UNDO => TableMove::new(action, "Undo"),
+                    (State::SelectHead, Some(i), _) if Some(i) == self.selected_head_offset => {
+                        TableMove::new(action, format!("Flip head {}", i + 1))
+                    }
+                    (State::SelectHead, Some(i), _) => {
+                        TableMove::new(action, format!("Swap with head {} ({})", i + 1, head(i)))
+                    }
+                    (_, Some(i), _) => TableMove::new(
+                        action,
+                        format!("Use a lucky stone on head {} ({})", i + 1, head(i)),
+                    ),
+                    (State::SelectTummy, _, Some(i)) => TableMove::new(
+                        action,
+                        format!(
+                            "Feed head {} ({}), replacing {}",
+                            i + 1,
+                            self.head_cards[i].front.name(),
+                            self.tummy_cards[i].table_card().label
+                        ),
+                    ),
+                    _ => TableMove::card(action, &piles),
+                }
+            })
+            .collect();
+        let heads: Vec<String> = (0..3)
+            .map(|i| {
+                format!(
+                    "{}. {} eating {}",
+                    i + 1,
+                    head(i),
+                    self.tummy_cards[i].table_card().label
+                )
+            })
+            .collect();
+        let action = match self.state {
+            State::SelectTummyOrHead => {
+                "Pick a pile's top card to feed an otter, or a head to swap or flip"
+            }
+            State::SelectTummy => "Pick the otter to feed",
+            State::SelectHead => "Pick a head to swap with, or the same head to flip it",
+            State::GameOverWin => "You fed every card. You win!",
+            State::GameOverLose => "No moves left. You lose.",
+        };
+        let cards_left: usize = self.piles.iter().map(|p| p.len()).sum();
+        Table {
+            current_player: 0,
+            game_over: self.winner.is_some(),
+            winners: if self.winner == Some(true) {
+                vec![0]
+            } else {
+                vec![]
+            },
+            prompt: format!(
+                "{}. Otters: {}. Lucky stones: {}. Cards left: {}",
+                action,
+                heads.join("; "),
+                self.lucky_stones,
+                cards_left
+            ),
+            // The pile tops are the cards to play
+            hand: piles,
+            trick: vec![None],
+            last_trick: None,
+            scores: vec![cards_left as i32],
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, _player: usize, action: i32) -> Result<(), String> {
+        if self.winner.is_some() {
+            return Err("game is over".to_string());
+        }
+        if !self.get_moves().contains(&action) {
+            return Err(format!("invalid move: {}", action));
+        }
+        self.apply_move(action);
+        self.changes = vec![];
+        Ok(())
+    }
+
+    // Otter has no AI (it is a solo game); never called by rooms
+    fn ai_move(&self, _iterations: usize, _threads: usize) -> i32 {
+        let moves = self.get_moves();
+        moves[rand::thread_rng().gen_range(0..moves.len())]
     }
 }
 
