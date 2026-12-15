@@ -4,6 +4,7 @@ pub mod hearts;
 pub mod hotdog;
 pub mod kaibosh;
 pub mod kansascity;
+pub mod northwood;
 pub mod otter1p;
 pub mod pala;
 pub mod smm;
