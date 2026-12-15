@@ -1,3 +1,4 @@
+pub mod cat_in_the_box;
 pub mod cincosverdes;
 pub mod dealers_dilemma;
 pub mod hearts;

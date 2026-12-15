@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 
 use serde::{de::DeserializeOwned, Serialize};
 
+use crate::games::cat_in_the_box::CatInTheBox;
 use crate::games::cincosverdes::CincosVerdesGame;
 use crate::games::dealers_dilemma;
 use crate::games::hearts::HeartsGame;
@@ -34,6 +35,7 @@ use crate::games::yokai2p::Yokai2pGame;
 // (alphabetical by name)
 pub static ROOM_GAMES: &[&dyn RoomEngine] = &[
     &Engine::<ThreeTrickyPigsGame>(PhantomData),
+    &Engine::<CatInTheBox>(PhantomData),
     &Engine::<CincosVerdesGame>(PhantomData),
     &Engine::<dealers_dilemma::Game>(PhantomData),
     &Engine::<Northwood>(PhantomData),
