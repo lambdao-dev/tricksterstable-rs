@@ -20,6 +20,7 @@ use ismcts::IsmctsHandler;
 use rand::{seq::SliceRandom, thread_rng, Rng};
 use serde::{Deserialize, Serialize};
 
+use crate::room::{RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 // Used by human players to confirm or undo the cards they selected to pass
@@ -593,6 +594,117 @@ impl HeartsGame {
             voids: self.voids.clone(),
             legal_moves: self.moves_for(player),
         }
+    }
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let (symbol, suit) = match self.suit {
+            Suit::Clubs => ("♣", "clubs"),
+            Suit::Diamonds => ("♦", "diamonds"),
+            Suit::Spades => ("♠", "spades"),
+            Suit::Hearts => ("♥", "hearts"),
+        };
+        let rank = match self.value {
+            11 => "J".to_string(),
+            12 => "Q".to_string(),
+            13 => "K".to_string(),
+            14 => "A".to_string(),
+            v => v.to_string(),
+        };
+        TableCard {
+            id: self.id,
+            label: format!("{}{}", rank, symbol),
+            suit: suit.to_string(),
+        }
+    }
+}
+
+impl RoomGame for HeartsGame {
+    const ID: &'static str = "hearts";
+    const NAME: &'static str = "Hearts";
+    const PLAYER_COUNTS: &'static [usize] = &[3, 4];
+
+    type View = PlayerView;
+
+    fn new_room(num_players: usize, human_players: Vec<usize>) -> Self {
+        Self::new_with_human_players(num_players, human_players)
+    }
+
+    fn num_players(&self) -> usize {
+        self.num_players
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            winner: self.winner,
+            current_is_human: self.is_human(self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let hand: Vec<TableCard> = self.hands[player].iter().map(|c| c.table_card()).collect();
+        let legal_moves = self
+            .moves_for(player)
+            .into_iter()
+            .map(|action| match action {
+                CONFIRM_PASS => TableMove {
+                    action,
+                    label: "Pass these cards".to_string(),
+                },
+                UNDO_PASS => TableMove {
+                    action,
+                    label: "Undo".to_string(),
+                },
+                _ => TableMove::card(action, &hand),
+            })
+            .collect();
+        let prompt = match (&self.state, self.pass_target(player)) {
+            (State::Pass, Some(target)) => {
+                let selected: Vec<String> = self.passed_cards[player]
+                    .iter()
+                    .map(|c| c.table_card().label)
+                    .collect();
+                format!(
+                    "Pass {} cards to player {} (selected: {})",
+                    PASS_COUNT,
+                    target + 1,
+                    if selected.is_empty() {
+                        "none".to_string()
+                    } else {
+                        selected.join(" ")
+                    }
+                )
+            }
+            _ => "Play a card. The lowest score wins.".to_string(),
+        };
+        Table {
+            current_player: self.current_player,
+            winner: self.winner,
+            prompt,
+            hand,
+            trick: self
+                .current_trick
+                .iter()
+                .map(|c| c.map(|c| c.table_card()))
+                .collect(),
+            scores: self.scores.clone(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        self.try_apply_move(player, action)
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        get_mcts_move(self, iterations as i32, threads)
     }
 }
 

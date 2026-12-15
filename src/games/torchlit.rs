@@ -16,6 +16,7 @@ use rand::thread_rng;
 use rand::{seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
 
+use crate::room::{RoomGame, RoomStatus, Table, TableCard, TableMove};
 use crate::utils::shuffle_and_divide_matching_cards;
 
 // Used to indicate when a player does not want to spawn more monsters
@@ -1609,6 +1610,130 @@ pub fn get_mcts_move_with_threads(
         (iterations as f64 / parallel_threads as f64) as usize,
     );
     ismcts.best_move().expect("should have a move to make")
+}
+
+impl Card {
+    fn table_card(&self) -> TableCard {
+        let suit = match self.suit {
+            Suit::Goblin => "Goblin",
+            Suit::Ghost => "Ghost",
+            Suit::Mimic => "Mimic",
+            Suit::Beholder => "Beholder",
+            Suit::Skull => "Skull",
+            Suit::Dragon => "Dragon",
+            Suit::Ooze => "Ooze",
+        };
+        TableCard {
+            id: self.id,
+            label: format!("{} {}", suit, self.value),
+            suit: suit.to_lowercase(),
+        }
+    }
+}
+
+impl RoomGame for TorchlitGame {
+    const ID: &'static str = "torchlit";
+    const NAME: &'static str = "Torchlit";
+    const PLAYER_COUNTS: &'static [usize] = &[4];
+
+    type View = PlayerView;
+
+    fn new_room(_num_players: usize, human_players: Vec<usize>) -> Self {
+        let mut game = Self::new_with_human_players(human_players);
+        // Animations are built for the mobile app; rooms render from views instead
+        game.no_changes = true;
+        game
+    }
+
+    fn num_players(&self) -> usize {
+        4
+    }
+
+    fn room_status(&self) -> RoomStatus {
+        RoomStatus {
+            current_player: self.current_player,
+            winner: self.winner,
+            current_is_human: self.is_human(self.current_player),
+            trick_count: self.trick_count,
+        }
+    }
+
+    fn player_view(&self, player: usize) -> PlayerView {
+        self.view_for(player)
+    }
+
+    fn table(&self, player: usize) -> Table {
+        let view = self.view_for(player);
+        let hand: Vec<TableCard> = view.hand.iter().map(|c| c.table_card()).collect();
+        let spawnable: Vec<TableCard> = self
+            .spawnable_cards
+            .iter()
+            .map(|c| c.table_card())
+            .collect();
+        let legal_moves = view
+            .legal_moves
+            .iter()
+            .map(|&action| match (&self.state, action) {
+                (State::SpawnMonsters, CONFIRM_SPAWN) => TableMove {
+                    action,
+                    label: "Done spawning".to_string(),
+                },
+                (State::SpawnMonsters, UNDO_SPAWN) => TableMove {
+                    action,
+                    label: "Undo".to_string(),
+                },
+                (State::SpawnMonsters, _) => {
+                    let mut m = TableMove::card(action, &spawnable);
+                    m.label = format!("Spawn {}", m.label);
+                    m
+                }
+                _ => TableMove::card(action, &hand),
+            })
+            .collect();
+        let prompt = match self.state {
+            State::LightTorch => "Choose a card to keep as your torch".to_string(),
+            State::Play => match (view.lead_suit, self.torches[player]) {
+                (Some(suit), _) => format!(
+                    "Play a card (follow {} if you can)",
+                    Card {
+                        suit,
+                        ..Default::default()
+                    }
+                    .table_card()
+                    .suit
+                ),
+                (None, Some(torch)) => {
+                    format!("Play a card. Your torch: {}", torch.table_card().label)
+                }
+                (None, None) => "Play a card".to_string(),
+            },
+            State::SpawnMonsters => format!(
+                "Player {} spawns monsters from the trick into the dungeons",
+                self.current_player + 1
+            ),
+        };
+        Table {
+            current_player: self.current_player,
+            winner: self.winner,
+            prompt,
+            hand,
+            trick: self
+                .current_trick
+                .iter()
+                .map(|c| c.map(|c| c.table_card()))
+                .collect(),
+            scores: self.scores.to_vec(),
+            legal_moves,
+        }
+    }
+
+    fn try_room_move(&mut self, player: usize, action: i32) -> Result<(), String> {
+        self.try_apply_move(player, action)
+    }
+
+    fn ai_move(&self, iterations: usize, threads: usize) -> i32 {
+        get_mcts_move_with_threads(self, iterations as i32, threads)
+    }
 }
 
 fn human_card_sorter(a: &Card, b: &Card) -> Ordering {
